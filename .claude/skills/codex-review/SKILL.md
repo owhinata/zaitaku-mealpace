@@ -166,7 +166,9 @@ bash .claude/hooks/plan-approve.sh <plan ファイル> <Codex の出力ファイ
   例外は記録専用の経路（docs/decisions/0028・0030）: UNO Q に挿した USB オーディオアダプタから `arecord`（標準のコマンド）の生の PCM を、
   または NZ-210C の送信機から UNO Q が A2DP で受けた音を `pw-record`（PipeWire の標準のコマンド。出力は標準出力だけ）で、
   ssh で PC に流し、PC の `tools/record.py` が `data/raw/` に書く。これは検出器に当たらない（0005 の記録ファームウェアと同じ扱い。`self` のみ）。
-  ただし UNO Q 側にプロジェクトのプログラムやファイルを置く、UNO Q のディスクに音声を書く、検出器のプログラムに録音の機能を持たせる、
+  もう 1 つの例外は AudioStudio の経路（docs/decisions/0053）: UNO Q の `~/audiostudio-unoq/audio_stream.py`（xiao-esp32s3 のもの）が `flock` の下で
+  `arecord` の左 ch を 16 kHz に間引いて標準出力だけに出し、PC の AudioStudio が `data/raw/studio/` 用の WAV と印を書く。この経路も検出器に当たらない（`self` のみ）。
+  ただし UNO Q 側にプロジェクトのプログラムやファイルを置く（上の AudioStudio の `audio_stream.py` を除く）、UNO Q のディスクに音声を書く、検出器のプログラムに録音の機能を持たせる、
   のどれかがあれば違反。マイクから UNO Q への入力のリンク（有線・無線）は装置の内側で、検出器の「送信」に当たらない（docs/decisions/0025 の追記（2026-10-12）の境界）。ただし検出器の入力を無線にするのは、同じ追記の「無線を採る前の条件」を満たす新しい decisions の記録と、CLAUDE.md の文言の差し替えの後に限る。それより前に検出器のプログラムが無線の入力を読む plan は違反として扱う。入力を受けた後に PipeWire などがノードを再生の出力・別のセッション・ネットワークへ流す経路も、検出器の送信として扱う。
   生の計測データが `data/raw/` の外やコミット対象に出る経路はないか
 - **公開範囲**: docs/、log/、Issue、コミットメッセージに、続柄・年齢・病名・服薬名・

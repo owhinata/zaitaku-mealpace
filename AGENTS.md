@@ -30,8 +30,11 @@
    記録の音声を標準入力で受ける再生モードを持つが、読むだけで、書かない・出さない。
    記録ファームウェア（`firmware/logger/`）は開発用の計測器で、生の音声を PC に送ってよい。咽喉マイクの学習用の記録は、
    UNO Q に挿した USB オーディオアダプタから `arecord` の生の PCM を、または NZ-210C の送信機から UNO Q が A2DP で受けた音を
-   `pw-record` で、ssh で PC に流し、PC で録る（開発用の計測。記録専用の経路で、検出器のプログラムとは別。記録の間は UNO Q に配った
-   検出器のプログラムを動かさず、UNO Q はディスクに音声を書かない。`docs/decisions/0025`・`0028`・`0030`・`0035`）。
+   `pw-record` で、ssh で PC に流し、PC で録る。もう 1 つの経路として、AudioStudio（作者の別リポジトリ xiao-esp32s3 の PC アプリ）が
+   ssh で UNO Q の `audio_stream.py` を起動し、`arecord` の左 ch を `features_np.decimate3` と同じ係数で 16 kHz に間引いて標準出力で
+   PC に流し、PC で 16 kHz の WAV と印（`.marks.csv`）に録ってよい（`docs/decisions/0053`）。どの経路も開発用の計測で、記録専用の経路で、
+   検出器のプログラムとは別。記録の間は UNO Q に配った検出器のプログラムを動かさず（`flock` で排他）、UNO Q はディスクに音声を書かない
+   （`docs/decisions/0025`・`0028`・`0030`・`0035`・`0053`）。
    PC 側の生波形は被験者ごとの規則（CLAUDE.md「データの扱い」）に従う（`docs/decisions/0005`）。
 5. **生の計測データをコミットしない。** `data/raw/` は .gitignore 済み。「解析のため一時的に」も不可。
    `data/sample/` に置く見本は被験者 `self` のみ、10秒以内。
