@@ -231,6 +231,11 @@ UNO Q の時計は起動の後に進むことがある（10/13、ファイルの
   （リポジトリには残す。UNO Q の上の古いものは人が 10/29 に `rm` した。`--delete` は使わない）。配った後に `ls -A ~/zaitaku-mealpace-device/` が一覧と一致すること。
   一覧の外の `.py`・`.npy`・`.npz` が残っていると、H 行の `code_sha256` が PC の値と合わず `record.py` は始めない。
   11/3（#53）から一覧に `zaitaku-detector.service`（単独モードのユニット）を足して 15 個。`.service` は `code_sha256` に入らない（`.py`・`.npy`・`.npz` だけを数える）。
+  12 月（#63、docs/decisions/0053）に R63 の候補の重み `m4-t4mm-4.npz`（`analysis/models/` へのリンク）を足して 16 個。`code_sha256` に入るので値が変わる（配り直してから記録する）。
+- **重みの選び方（`--model`、#63）**: `detector.py --model <名前>` はこのディレクトリの重みの名前（`m4-0038.npz`・`m4-t4mm-4.npz`）だけを受け、パスは受けない。既定は
+  `m4-0038.npz`（単独モードのユニットは `--model` を付けず、これを使う）。照合は `--expect-config`・`--expect-sha256` のまま（候補は 0053 の `R63-CONFIG`・`R63-MODEL` の値）。
+  記録は `tools/record.py --unoq-detector --candidate r63`、採否は `tools/unoq_session_check.py --candidate r63`、再生モードの照合は
+  `tools/unoq_replay_check.py --candidate r63` が同じ値を渡す（省けば M4 のまま）。
 - **起動**（人が直接打つのは照合だけ。記録は `tools/record.py --unoq-detector` が ssh で起動する）。BLAS のスレッドを 1 つにする 3 つの変数を `env` で渡し
   （`detector.py` も numpy の import の前に同じ値を置く。0040 決定 3）、`python3 -u -B`（`__pycache__` を作らない）:
 

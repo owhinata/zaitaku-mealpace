@@ -16,7 +16,8 @@
          平均（52 次元。features_v2.a52_segment）。
 メル行列は PC で librosa.filters.mel から作った .npy（make_features_np_consts.py）
 を読む。cnn_forward は小さな CNN の numpy の順伝播（学習は compare.py）。
-畳み込みは im2col ＋ 行列の積（docs/decisions/0040 決定 1）。
+t4mm_forward は R63 の候補の構造 t4mm（docs/decisions/0053、学習は m4_arch.py）の
+順伝播。畳み込みは im2col ＋ 行列の積（docs/decisions/0040 決定 1）。
 
 波形を返すのは間引きの関数だけ。特徴量と順伝播の関数は波形を戻り値に含めない。
 どの関数もファイルを書かず、標準出力に出さない。
@@ -297,6 +298,31 @@ def cnn_forward(params: Mapping[str, np.ndarray], M: np.ndarray) -> np.ndarray:
     return 1.0 / (1.0 + np.exp(-z.astype(np.float64)))
 
 
+def t4mm_forward(
+    params: Mapping[str, np.ndarray], M: np.ndarray
+) -> np.ndarray:
+    """構造 t4mm（docs/decisions/0053 の 5。m4_arch.py）の順伝播。params:
+    conv{1,2,3,4}.{weight,bias}、fc.{weight,bias}（fc は (1, 64)）。M: 正規化済みの
+    (B, 98, 40)。陽性確率 (B,)。cnn_forward の畳み込み 3 層 → max-pool 2 → conv4
+    （32→32、3x3、ReLU）→ 周波数方向の平均 → 時間方向の [平均, 最大] → 線形。
+    畳み込みは cnn_forward と同じ _conv3x3（im2col、0040 決定 1）と _maxpool2。
+    m4_arch.forward（PC の学習の採点）もこれを呼ぶ（実装は 1 つ）。"""
+    x = np.asarray(M, dtype=np.float32)[:, None, :, :]
+    for k in range(3):
+        x = _conv3x3(
+            x, params[f"conv{k + 1}.weight"], params[f"conv{k + 1}.bias"]
+        )
+        x = np.maximum(x, 0.0)
+        if k < 2:
+            x = _maxpool2(x)
+    x = _conv3x3(_maxpool2(x), params["conv4.weight"], params["conv4.bias"])
+    x = np.maximum(x, 0.0)
+    x = x.mean(axis=3)  # (B, 32, T')
+    g = np.concatenate((x.mean(axis=2), x.max(axis=2)), axis=1)  # (B, 64)
+    z = g @ params["fc.weight"].T[:, 0] + params["fc.bias"][0]
+    return 1.0 / (1.0 + np.exp(-z.astype(np.float64)))
+
+
 # --- 照合用の決定的な合成入力（乱数を使わない数式。装置と PC で作り直す） ---
 
 
@@ -348,6 +374,29 @@ def random_cnn(rng) -> dict:
     )
     params["fc.bias"] = np.zeros(1, np.float32)
     return params
+
+
+def t4mm_shapes() -> dict:
+    """t4mm の重みの名前 → 形（PyTorch の state_dict の名前。m4_arch.shapes("t4mm")
+    と同じ並び）。"""
+    c = CNN_CONV[-1][1]  # 32
+    shapes = {k: v for k, v in _cnn_shapes().items() if k.startswith("conv")}
+    shapes["conv4.weight"] = (c, c, 3, 3)
+    shapes["conv4.bias"] = (c,)
+    shapes["fc.weight"] = (1, 2 * c)
+    shapes["fc.bias"] = (1,)
+    return shapes
+
+
+def random_t4mm(rng) -> dict:
+    """時間を測るための t4mm の乱数の重み（同じ形。学習済みではない。
+    random_cnn と同じ作り方: 重みは正規分布 0.1、バイアスは 0）。"""
+    return {
+        k: (
+            rng.normal(0, 0.1, s) if k.endswith("weight") else np.zeros(s)
+        ).astype(np.float32)
+        for k, s in t4mm_shapes().items()
+    }
 
 
 def reference_cnn() -> tuple:

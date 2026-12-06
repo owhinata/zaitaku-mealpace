@@ -34,6 +34,27 @@ def session(name, n=24, swallows=(2.0,), seed=0):
     )
 
 
+def _t4mm_before(params, M):
+    """m4_arch.forward("t4mm") as it was before plan #63 step 5 moved it to
+    features_np.t4mm_forward (kept here only to check the move)."""
+    x = np.asarray(M, dtype=np.float32)[:, None, :, :]
+    for k in range(3):
+        x = features_np._conv3x3(
+            x, params[f"conv{k + 1}.weight"], params[f"conv{k + 1}.bias"]
+        )
+        x = np.maximum(x, 0.0)
+        if k < 2:
+            x = features_np._maxpool2(x)
+    x = features_np._conv3x3(
+        features_np._maxpool2(x), params["conv4.weight"], params["conv4.bias"]
+    )
+    x = np.maximum(x, 0.0)
+    x = x.mean(axis=3)
+    g = np.concatenate((x.mean(axis=2), x.max(axis=2)), axis=1)
+    z = g @ params["fc.weight"].T[:, 0] + params["fc.bias"][0]
+    return 1.0 / (1.0 + np.exp(-z.astype(np.float64)))
+
+
 class ShapeTest(unittest.TestCase):
     def test_shapes_and_counts(self):
         self.assertEqual(m4_arch.shapes("base"), m4_infer.CNN_SHAPES)
@@ -54,6 +75,27 @@ class ShapeTest(unittest.TestCase):
         np.testing.assert_array_equal(
             m4_arch.forward("base", p, Z), features_np.cnn_forward(p, Z)
         )
+
+    def test_t4mm_shapes_are_the_device_shapes(self):
+        """m4_infer.T4MM_SHAPES・features_np.t4mm_shapes() は shapes("t4mm") と
+        名前・形・並びまで同じ（保存の鍵の順も変わらない）。"""
+        want = m4_arch.shapes("t4mm")
+        for got in (m4_infer.T4MM_SHAPES, features_np.t4mm_shapes()):
+            self.assertEqual(list(got.items()), list(want.items()))
+        p = features_np.random_t4mm(np.random.default_rng(0))
+        self.assertEqual({k: v.shape for k, v in p.items()}, want)
+        self.assertTrue(all(v.dtype == np.float32 for v in p.values()))
+
+    def test_t4mm_forward_is_features_np_and_unchanged(self):
+        """t4mm の forward は features_np.t4mm_forward を呼ぶ（実装は 1 つ）。値は
+        移す前の m4_arch.forward（下の _t4mm_before）とビットまで同じ。"""
+        for seed, B in ((4, 1), (5, 7), (6, 300)):
+            rng = np.random.default_rng(seed)
+            p = m4_arch.random_params("t4mm", rng)
+            Z = rng.normal(0, 1, (B, 98, 40)).astype(np.float32)
+            got = m4_arch.forward("t4mm", p, Z)
+            np.testing.assert_array_equal(got, features_np.t4mm_forward(p, Z))
+            np.testing.assert_array_equal(got, _t4mm_before(p, Z))
 
     def test_conv1d(self):
         rng = np.random.default_rng(2)
@@ -91,6 +133,10 @@ class TorchTest(unittest.TestCase):
                 with torch.no_grad():
                     want = torch.sigmoid(net(torch.from_numpy(Z))).numpy()
                 np.testing.assert_allclose(m4_arch.forward(arch, p, Z), want, atol=1e-5)
+                if arch == "t4mm":  # the device's forward itself (plan #63 step 5)
+                    np.testing.assert_allclose(
+                        features_np.t4mm_forward(p, Z), want, atol=1e-5
+                    )
 
     def test_base_net_is_compare_net(self):
         torch = compare._torch_setup(0)
@@ -133,10 +179,14 @@ class ConfigTest(unittest.TestCase):
         for bad in (CONFIG + " arch=base", CONFIG + " arch=big", CONFIG + " arch="):
             with self.subTest(bad), self.assertRaises(ValueError):
                 m4_arch.parse_config(bad)
-        # the device path stays strict
+        # the device path takes t4mm only (plan #63 step 5); mm and tcmm stay out
         for arch in EXPERIMENTAL:
-            with self.assertRaises(ValueError):
-                m4_infer.parse_config(m4_arch.arch_config(CONFIG, arch))
+            text = m4_arch.arch_config(CONFIG, arch)
+            if arch in m4_infer.DEVICE_ARCHS:
+                self.assertEqual(m4_infer.parse_config(text), cfg)
+                continue
+            with self.subTest(arch), self.assertRaises(ValueError):
+                m4_infer.parse_config(text)
 
 
 class SaveLoadTest(unittest.TestCase):
@@ -165,6 +215,12 @@ class SaveLoadTest(unittest.TestCase):
                     for s in (0, 1, 2)
                 ], axis=0)
                 np.testing.assert_allclose(m4_arch.model_prob(m, X), want, atol=1e-12)
+                if arch in m4_infer.DEVICE_ARCHS:  # t4mm: the device path too
+                    d = m4_infer.load_model(out)
+                    np.testing.assert_array_equal(
+                        m4_infer.model_prob(d, X), m4_arch.model_prob(m, X)
+                    )
+                    continue
                 with self.assertRaises(ValueError):
                     m4_infer.load_model(out)  # not for the device path
 

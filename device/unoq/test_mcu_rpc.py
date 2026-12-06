@@ -428,6 +428,8 @@ EXPECTED_DEPLOY = [
     "led_check.py",
     "led_rule.py",
     "m4-0038.npz",
+    # R63 の候補の重み（docs/decisions/0053、Issue #63。detector.py --model）
+    "m4-t4mm-4.npz",
     "m4_infer.py",
     "mcu_rpc.py",
     "mel26_htk_0_4000.npy",

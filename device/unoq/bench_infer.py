@@ -15,7 +15,9 @@ mfe40・a52・cnn_forward を計算し、features_np_ref.npz（PC の librosa �
 測るもの（各 --n 回、測らない --warmup 回。time.perf_counter_ns）:
   (a) 間引き: 48 kHz の 1 ホップ分（0.25 秒・0.1 秒）を Decimate3.process に渡す
   (b) mfe40（16000 サンプル → 98 × 40）
-  (c) CNN: 帯域ごとの正規化 ＋ cnn_forward（B = 1、乱数の重み）
+  (c) CNN: 帯域ごとの正規化 ＋ cnn_forward（B = 1、乱数の重み）。続けて R63 の
+      候補の構造 t4mm（t4mm_forward、B = 1、別の種の乱数の重み。Issue #63）。
+      (f) の構成は base のまま（t4mm の全体の時間は装置の proc_ms で見る）
   (d) a52 ＋ 標準化 ＋ ロジスティック回帰（乱数の係数）
   (e) RPC: zm_set_state(消灯) の往復（描画は含まない。--no-rpc で省く）
   (f) 全体: 1 ホップ分の間引き → 直近 16000 サンプル（メモリのリング）の特徴量
@@ -51,6 +53,8 @@ LIMIT_MS = {0.25: 250.0, 0.1: 100.0}
 ENV_VARS = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS")
 # 48 kHz の合成ブロック（乱数）の RMS。解析の目盛り（int16 ÷ 32768）に合わせる
 BLOCK_RMS = 0.05
+# t4mm の乱数の重みの種（既存の乱数の並びとは別。Issue #63）
+T4MM_SEED = 63
 
 
 # --- 照合 ---
@@ -116,10 +120,17 @@ class Model:
         self.a_std = 1.0 + rng.random(n)
         self.lr_w = rng.normal(0.0, 0.1, n)
         self.lr_b = 0.0
+        self.t4mm = fnp.random_t4mm(np.random.default_rng(T4MM_SEED))
 
     def cnn_prob(self, M) -> float:
         Z = (M - self.mel_mean) / self.mel_std
         return float(fnp.cnn_forward(self.cnn, Z[None])[0])
+
+    def t4mm_prob(self, M) -> float:
+        """R63 の候補の構造 t4mm（docs/decisions/0053）。重みは別の乱数
+        （t4mm_rng）で作る（上の乱数の並びと既存の計測を変えない）。"""
+        Z = (M - self.mel_mean) / self.mel_std
+        return float(fnp.t4mm_forward(self.t4mm, Z[None])[0])
 
     def lr_prob(self, f) -> float:
         z = ((f - self.a_mean) / self.a_std) @ self.lr_w + self.lr_b
@@ -287,6 +298,11 @@ def run(link, n, warmup) -> list:
     parts["cnn"] = measure(lambda: model.cnn_prob(M), n, warmup)
     lines.append(
         f"(c) CNN（正規化 ＋ cnn_forward、B = 1）: {fmt(parts['cnn'])}"
+    )
+    parts["t4mm"] = measure(lambda: model.t4mm_prob(M), n, warmup)
+    lines.append(
+        "(c) CNN t4mm（R63 の候補の構造。正規化 ＋ t4mm_forward、B = 1、"
+        f"乱数の重み）: {fmt(parts['t4mm'])}"
     )
     parts["lr"] = measure(lambda: model.lr_prob(fnp.a52(seg)), n, warmup)
     lines.append(f"(d) a52 ＋ 標準化 ＋ ロジスティック回帰: {fmt(parts['lr'])}")

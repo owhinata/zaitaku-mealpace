@@ -92,12 +92,14 @@ class ModelFileTest(unittest.TestCase):
         self.assertEqual(m["config"], fixed_eval.R63_CONFIG)
         self.assertEqual(m["arch"], "t4mm")
         self.assertEqual(m["cfg"], m4_infer.parse_config(fixed_eval.M4_CONFIG))
-        # 装置の経路（m4_infer）はまだ t4mm を読まない（plan のステップ 5 で足す）
-        with self.assertRaises(ValueError):
-            m4_infer.load_model(p)
+        # 装置の経路（m4_infer）も t4mm を読み、同じ確率を出す（plan のステップ 5）
+        d = m4_infer.load_model(p)
+        self.assertEqual(d["config"], fixed_eval.R63_CONFIG)
+        self.assertEqual(d["cfg"]["arch"], "t4mm")
         X = np.random.default_rng(0).normal(0, 1, (3, 98, 40)).astype(np.float32)
         prob = m4_arch.model_prob(m, X)
         self.assertEqual(prob.shape, (3,))
+        np.testing.assert_array_equal(m4_infer.model_prob(d, X), prob)
         self.assertTrue(np.all((prob >= 0) & (prob <= 1)))
 
 
@@ -433,8 +435,11 @@ class R63RunTest(unittest.TestCase):
                 m = m4_arch.load_model(out)
                 self.assertEqual(m["arch"], arch)
                 self.assertEqual(m["config"], fixed_eval.M4_CONFIG + f" arch={arch}")
-                with self.assertRaises(ValueError):
-                    m4_infer.load_model(out)
+                if arch in m4_infer.DEVICE_ARCHS:  # t4mm（plan #63 のステップ 5）
+                    self.assertEqual(m4_infer.load_model(out)["config"], m["config"])
+                else:
+                    with self.assertRaises(ValueError):
+                        m4_infer.load_model(out)
                 self.assertTrue(any(s.startswith("- model: path=") for s in fl))
                 self.assertIn(f"- network: {m4_arch.describe(arch)}", fl)
                 if arch == "t4mm":

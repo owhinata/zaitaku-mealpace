@@ -83,6 +83,9 @@ unoq-detector。docs/data-schema.md）。音声は UNO Q からも PC にも出�
 マーカーの t_ms は装置の時計（offset で直した値）。--subject p1・--throat・
 --indicator・--port とは同時に使えない。--cond meal は --feat と --no-rpc が要る。
 記録の間も終わりにも、陽性・prob・led・FEAT の値と集計は表示しない。
+--candidate r63（Issue #63、docs/decisions/0053）: 構成と重みを fixed_eval の
+R63_CONFIG・R63_MODEL にし、検出器に --model m4-t4mm-4.npz を渡す。H 行の照合も
+その値で行い、meta.json に candidate を書く。省けば M4（0038）のまま。
 
 構成 B（--throat sh12jk-nz210c-a2dp-unoq、Issue #38、docs/decisions/0030）: 子は
 ssh 越しの `pw-record`（UNO Q の PipeWire の bluez_input のノードから標準出力へ。
@@ -1955,6 +1958,9 @@ UNOQ_STOPS = (
 UNOQ_HEARTBEAT_S = 0.5
 UNOQ_HEARTBEAT_TIMEOUT_S = 2.0
 UNOQ_HEARTBEAT_BYTE = b"\n"
+# --candidate の値（plan #63 の 5 節）。r63 = docs/decisions/0053 の R63-CONFIG・
+# R63-MODEL（m4-t4mm-4.npz）。省けば M4（0038）のまま
+UNOQ_CANDIDATES = ("r63",)
 
 
 def analysis_modules():
@@ -1986,19 +1992,42 @@ def local_code_sha256() -> str:
     return m4_infer.code_sha256(UNOQ_DEPLOY_DIR / n for n in deploy_list())
 
 
-def expected_unoq() -> dict:
-    """detector.py の H 行と照らす値（fixed_eval の 0038 の定数）。"""
+def expected_unoq(candidate: str | None = None) -> dict:
+    """detector.py の H 行と照らす値。既定は fixed_eval の 0038 の定数
+    （M4_CONFIG・M4_MODEL）。candidate = "r63" なら 0053 の R63_CONFIG・R63_MODEL
+    と、検出器に --model で渡す重みの名前（R63_MODEL の path の最後の要素。
+    DEPLOY_FILES にあること）を足す（plan #63 の 5 節）。"""
     fixed_eval, _, features_np = analysis_modules()
-    if fixed_eval.M4_CONFIG is None or fixed_eval.M4_MODEL is None:
-        raise SystemExit("fixed_eval.M4_CONFIG・M4_MODEL がまだありません")
-    model = m4_model_fields(fixed_eval.M4_MODEL)
-    return {
-        "m4_config": fixed_eval.M4_CONFIG,
+    if candidate is None:
+        if fixed_eval.M4_CONFIG is None or fixed_eval.M4_MODEL is None:
+            raise SystemExit("fixed_eval.M4_CONFIG・M4_MODEL がまだありません")
+        config, value = fixed_eval.M4_CONFIG, fixed_eval.M4_MODEL
+    elif candidate == "r63":
+        config, value = fixed_eval.R63_CONFIG, fixed_eval.R63_MODEL
+    else:
+        raise SystemExit(f"候補は {' / '.join(UNOQ_CANDIDATES)} だけ: {candidate!r}")
+    model = m4_model_fields(value)
+    out = {
+        "m4_config": config,
         "model": model,
         "code_sha256": local_code_sha256(),
         "feature_set": features_np.FEAT82_SET,
         "feature_names": list(features_np.FEAT82_NAMES),
     }
+    if candidate is not None:
+        name = Path(model["path"]).name
+        if name not in deploy_list():
+            raise SystemExit(f"{name} が device/unoq/DEPLOY_FILES にありません")
+        out["candidate"] = candidate
+        out["model_name"] = name
+    return out
+
+
+def expected_source(exp: dict) -> tuple[str, str]:
+    """H 行の照合の文に出す (構成の出どころ, 重みの出どころ)。"""
+    if exp.get("candidate") == "r63":
+        return "fixed_eval.R63_CONFIG（0053）", "fixed_eval.R63_MODEL（0053）"
+    return "fixed_eval.M4_CONFIG（0038）", "fixed_eval.M4_MODEL（0038）"
 
 
 def detector_command(args: list[str]) -> str:
@@ -2017,6 +2046,10 @@ def detector_args(device, feat, no_rpc, exp, mode="--live") -> list[str]:
         out.append("--feat")
     if no_rpc:
         out.append("--no-rpc")
+    if exp.get("model_name"):
+        # 候補（--candidate）のときだけ。既定（M4）では渡さない（検出器の既定は
+        # m4-0038.npz）
+        out += ["--model", exp["model_name"]]
     return out + [
         "--expect-config",
         exp["m4_config"],
@@ -2692,10 +2725,11 @@ def header_error(
     """H 行の値と期待の照合。違えば理由の文。"""
     if h.get("fw") != UNOQ_FW:
         return f"H の fw が {UNOQ_FW} ではありません: {h.get('fw')!r}"
+    src_config, src_model = expected_source(exp)
     if h.get("m4_config") != exp["m4_config"]:
-        return "H の m4_config が fixed_eval.M4_CONFIG（0038）と違います"
+        return f"H の m4_config が {src_config} と違います"
     if h.get("model_sha256") != exp["model"]["sha256"]:
-        return "H の model_sha256 が fixed_eval.M4_MODEL（0038）と違います"
+        return f"H の model_sha256 が {src_model} と違います"
     if h.get("code_sha256") != exp["code_sha256"]:
         return (
             "H の code_sha256 が手元の DEPLOY_FILES と違います"
@@ -2732,7 +2766,13 @@ def run_unoq(a, port_explicit: bool) -> None:
     if err:
         sys.exit(err)
     host, device = a.unoq_host, a.unoq_device
-    exp = expected_unoq()
+    candidate = getattr(a, "candidate", None)
+    exp = expected_unoq(candidate)
+    if candidate is not None:
+        print(
+            f"候補 {candidate}: 構成と重みを {expected_source(exp)[0]}・"
+            f"{exp['model_name']} にして検出器を起動する"
+        )
     # service_error は busy_error より前（ユニットの子を「記録の経路」と出す前に）
     for check in (asoundrc_error, service_error, busy_error, swap_error):
         err = check(host)
@@ -2962,6 +3002,9 @@ def finish_unoq(
         "windows": len(rows),
         "windows_lost": lost,
     }
+    if exp.get("candidate") is not None:
+        # 候補のときだけ（docs/data-schema.md。M4 のセッションには入れない）
+        extra["candidate"] = exp["candidate"]
     if a.feat:
         extra["feature_set"] = exp["feature_set"]
         extra["feature_names"] = exp["feature_names"]
@@ -3082,6 +3125,14 @@ def main():
         help="--unoq-detector で検出器に --no-rpc を渡す（マトリクスに表示しない。"
         "起動前に消灯を送り、目で確かめてから始める）",
     )
+    ap.add_argument(
+        "--candidate",
+        default=None,
+        choices=UNOQ_CANDIDATES,
+        help="--unoq-detector で候補の構成と重みを使う（r63: docs/decisions/0053 の "
+        "R63-CONFIG・R63-MODEL、検出器に --model m4-t4mm-4.npz を渡す。meta.json に "
+        "candidate を書く）。省けば M4（0038）のまま",
+    )
     a = ap.parse_args()
     port_explicit = a.port is not None
     if a.port is None:
@@ -3094,8 +3145,8 @@ def main():
         # M4 の装置のセッション（#47）
         run_unoq(a, port_explicit)
         return
-    if a.feat or a.no_rpc:
-        sys.exit("--feat・--no-rpc は --unoq-detector のときだけ")
+    if a.feat or a.no_rpc or a.candidate is not None:
+        sys.exit("--feat・--no-rpc・--candidate は --unoq-detector のときだけ")
     if a.throat is not None:
         # 咽喉マイクだけのセッション。既定の動作の通り道は変えない
         run_throat(a)

@@ -13,6 +13,11 @@ m4_compare.py から移したもの（m4_compare は同じ名前を再輸出す�
   code_sha256  配るファイル（.py・.npy・.npz）の sha256 をまとめた値（装置と
                PC で同じ計算。record.py --unoq-detector の照合）。
   Detector     1 窓ずつ進める（step）。値の経路は model_prob を窓 1 つで呼ぶ形。
+R63 の候補（docs/decisions/0053、plan #63 の 5 節）: 構成の文の末尾の " arch=t4mm"
+を parse_config が受け、load_model が t4mm の鍵と形（T4MM_SHAPES）を確かめ、
+model_prob が features_np.t4mm_forward を使う（config_arch・cnn_shapes・
+cnn_forward_of）。arch の無い文（m4-0038 など）の読み方と値は前のまま。
+mm・tcmm は受けない。
 
 依存は numpy・features_np・postprocess・led_rule と標準ライブラリだけ。ファイルを
 書かない。標準出力に出さない。波形・特徴量を保存しない。
@@ -57,14 +62,30 @@ CNN_SHAPES = {
     "fc.weight": (1, 32),
     "fc.bias": (1,),
 }
+# R63 の候補の構造（docs/decisions/0053）。base の 3 層の後に conv4、fc は (1, 64)
+T4MM_SHAPES = features_np.t4mm_shapes()
+ARCH_TAG = "arch="
+BASE_ARCH = "base"
+# 装置の経路が受ける arch（構成の文の末尾の " arch=NAME"）。mm・tcmm は受けない
+DEVICE_ARCHS = ("t4mm",)
 N_MEL = features_np.N_MEL_CNN
 N_LR = 4 * features_np.N_MFCC  # 52
 MODEL_FORMAT = 1
 
 
 def parse_config(text: str) -> dict:
-    """M4-CONFIG の値を読む。形が違えば ValueError。"""
+    """M4-CONFIG の値を読む。形が違えば ValueError。
+
+    末尾の " arch=t4mm"（R63 の候補の構造。docs/decisions/0053 の R63-CONFIG）を
+    受け、そのときだけ戻り値に "arch": "t4mm" を足す（CNN の構成に限る）。
+    ほかの arch（base・mm・tcmm など）を書いた文は受けない。arch の無い文の
+    読み方と戻り値は前のまま。"""
     parts = text.split(" ")
+    arch = None
+    if parts[-1].startswith(ARCH_TAG):
+        arch = parts.pop()[len(ARCH_TAG) :]
+        if arch not in DEVICE_ARCHS:
+            raise ValueError(f"M4-CONFIG の arch が違います: {text!r}")
     kv = [p.split("=", 1) for p in parts]
     if [k[0] for k in kv] != list(CONFIG_KEYS) or any(len(k) != 2 for k in kv):
         raise ValueError(f"M4-CONFIG の形が違います: {text!r}")
@@ -114,7 +135,29 @@ def parse_config(text: str) -> dict:
         raise ValueError(
             f"M4-CONFIG の後処理の値が違います: {text!r}"
         ) from None
+    if arch is not None:
+        if out["kind"] != "cnn":
+            raise ValueError(f"arch は CNN の構成だけです: {text!r}")
+        out["arch"] = arch
     return out
+
+
+def config_arch(cfg: dict) -> str:
+    """parse_config の戻り値の構造（arch の無い構成は "base"）。"""
+    return cfg.get("arch", BASE_ARCH)
+
+
+def cnn_shapes(cfg: dict) -> dict:
+    """CNN の構成の重みの名前 → 形（base は CNN_SHAPES、t4mm は T4MM_SHAPES）。"""
+    return T4MM_SHAPES if config_arch(cfg) == "t4mm" else CNN_SHAPES
+
+
+def cnn_forward_of(cfg: dict):
+    """CNN の構成の順伝播（base は features_np.cnn_forward、t4mm は
+    features_np.t4mm_forward）。"""
+    if config_arch(cfg) == "t4mm":
+        return features_np.t4mm_forward
+    return features_np.cnn_forward
 
 
 def config_mask(cfg: dict, prob, valid, t_start_s) -> np.ndarray:
@@ -146,7 +189,7 @@ def _expected_keys(cfg: dict) -> dict:
         )
         return keys
     for s in cfg["seeds"]:
-        for k, shp in CNN_SHAPES.items():
+        for k, shp in cnn_shapes(cfg).items():
             keys[f"s{s}/{k}"] = (shp, "f4")
         keys[f"s{s}/mean"] = ((N_MEL,), "f8")
         keys[f"s{s}/std"] = ((N_MEL,), "f8")
@@ -191,7 +234,9 @@ def load_model(path: Path) -> dict:
 
 def model_prob(model: dict, X: np.ndarray) -> np.ndarray:
     """窓ごとの確率。CNN は X (n, 98, 40) の対数メル、LR は X (n, 52) の a52。
-    種が複数なら確率の算術平均（5.2）。numpy と features_np だけで計算する。"""
+    種が複数なら確率の算術平均（5.2）。numpy と features_np だけで計算する。
+    CNN の順伝播は構成の arch で選ぶ（base は cnn_forward、t4mm は t4mm_forward。
+    正規化・まとめ方・種の平均は同じ）。"""
     cfg, a = model["cfg"], model["arrays"]
     X = np.asarray(X)
     if cfg["kind"] == "lr":
@@ -201,15 +246,17 @@ def model_prob(model: dict, X: np.ndarray) -> np.ndarray:
         )
         z = Z.astype(np.float64) @ a["coef"] + float(a["intercept"])
         return 1.0 / (1.0 + np.exp(-z))
+    forward = cnn_forward_of(cfg)
+    names = cnn_shapes(cfg)
     probs = []
     for s in cfg["seeds"]:
-        params = {k: a[f"s{s}/{k}"] for k in CNN_SHAPES}
+        params = {k: a[f"s{s}/{k}"] for k in names}
         mean, std = a[f"s{s}/mean"], a[f"s{s}/std"]
         p = np.zeros(len(X))
         B = 256  # cnn_score と同じ 256 窓ずつのまとめ（結果は変わらない）
         for k in range(0, len(X), B):
             Z = ((X[k : k + B] - mean) / std).astype(np.float32)
-            p[k : k + B] = features_np.cnn_forward(params, Z)
+            p[k : k + B] = forward(params, Z)
         probs.append(p)
     return probs[0] if len(probs) == 1 else postprocess.ensemble_mean(probs)
 

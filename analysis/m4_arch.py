@@ -25,11 +25,12 @@ rounding; test_m4_arch).
 
 Saved model: the experimental config string is the variant's config with
 " arch=NAME" appended (only for a non-base architecture, so base files stay
-those of m4_compare / m4_variant). m4_infer.parse_config rejects that
-string, so such a file does not load in the device inference path;
-AudioStudio loads a t4mm file (its port of forward) and rejects the other
-architectures; load_model / model_prob here read both kinds (a base file
-through m4_infer unchanged).
+those of m4_compare / m4_variant). m4_infer.parse_config accepts only
+" arch=t4mm" (the R63 candidate, docs/decisions/0053; plan #63 step 5) and
+rejects mm and tcmm, so a t4mm file loads in the device inference path and
+the others do not. The t4mm forward is features_np.t4mm_forward (shared
+with the device; forward here calls it). load_model / model_prob here read
+every kind (a base file through m4_infer unchanged).
 """
 
 from __future__ import annotations
@@ -190,6 +191,9 @@ def forward(arch: str, params, M: np.ndarray) -> np.ndarray:
     check_arch(arch)
     if arch == BASE:
         return features_np.cnn_forward(params, M)
+    if arch == "t4mm":
+        # the device's forward (shared with m4_infer; one implementation)
+        return features_np.t4mm_forward(params, M)
     x = np.asarray(M, dtype=np.float32)[:, None, :, :]
     for k in range(3):
         x = features_np._conv3x3(
@@ -198,11 +202,6 @@ def forward(arch: str, params, M: np.ndarray) -> np.ndarray:
         x = np.maximum(x, 0.0)
         if k < 2:
             x = features_np._maxpool2(x)
-    if arch == "t4mm":
-        x = features_np._conv3x3(
-            features_np._maxpool2(x), params["conv4.weight"], params["conv4.bias"]
-        )
-        x = np.maximum(x, 0.0)
     x = x.mean(axis=3)  # (B, 32, T')
     if arch == "tcmm":
         for k, dil in enumerate(TC_DILATIONS):

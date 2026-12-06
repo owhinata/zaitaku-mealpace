@@ -516,6 +516,18 @@ python analysis/evaluate_detector.py data/raw --scorer path/to/m2_scorer.py   # 
   `features_np_ref.npz` で差 1e-6 以下（参照とは 1e-5 以下）を確かめる。
 - PC の道具（`tools/`）: `unoq_replay_check.py`（学習用 `meal` の `throat.wav` を装置の再生モードに流し、PC の再計算と比べる。集計だけを出し、ファイルを書かない）、
   `unoq_session_check.py`（評価用 `meal` の採否の材料。`detect.csv`・`feat.csv` は時刻の列だけを読む）。
+- R63 の候補（`t4mm`。#63、docs/decisions/0053、plan #63 のステップ 5）: `parse_config` は構成の文の末尾の ` arch=t4mm` を受け、そのときだけ戻り値に `"arch": "t4mm"`
+  を足す（arch の無い文の戻り値と `m4-0038.npz` の読み方・値は前のまま。`mm`・`tcmm` は受けない）。`load_model` は `T4MM_SHAPES`（base の 3 層 ＋ `conv4` 32→32、
+  `fc` (1, 64)）で鍵と形を確かめ、`model_prob` は `features_np.t4mm_forward` を使う（`config_arch`・`cnn_shapes`・`cnn_forward_of`）。`t4mm_forward` は `_conv3x3`
+  （im2col）と `_maxpool2` をそのまま使い、`m4_arch.forward("t4mm")` もこれを呼ぶ（実装は 1 つ。移す前の値とビットまで同じ、PyTorch とは 1e-5 以内を
+  `test_m4_arch.py` で確かめる）。`features_np_ref.npz` の照合（0040）は base のまま。
+  - 装置: `detector.py --model <名前>`（`MODEL_NAMES` = `DEPLOY_FILES` の重み `m4-0038.npz`・`m4-t4mm-4.npz` だけ。パスは受けない。既定 `m4-0038.npz`）。
+    `--expect-config`・`--expect-sha256` の照合はそのまま。単独モードのユニットは `--model` を付けない（`m4-0038.npz` のまま）。`device/unoq/m4-t4mm-4.npz` は
+    `analysis/models/m4-t4mm-4.npz` へのリンクで、`code_sha256` に入る（足したので値が変わった。記録の前に `deploy-unoq` で配り直す）。
+  - PC: `tools/record.py --unoq-detector --candidate r63`（構成と重みを `fixed_eval.R63_CONFIG`・`R63_MODEL` にし、検出器に `--model m4-t4mm-4.npz` を渡す。
+    H 行の照合も同じ値。`meta.json` に `candidate: "r63"`）、`tools/unoq_session_check.py --candidate r63`（条件 7 を R63 の値と `candidate` で照らす）、
+    `tools/unoq_replay_check.py --candidate r63`（再生モードの照合を候補の重みで）。`--candidate` を省けば M4（0038）のまま。
+  - `device/unoq/bench_infer.py` は (c) の次に t4mm の 1 窓（正規化 ＋ `t4mm_forward`、B = 1、別の種の乱数の重み）の時間を出す（既存の行は変えない）。
 
 ## M4 の評価側の採点（`m4_final_eval.py`。#49）
 

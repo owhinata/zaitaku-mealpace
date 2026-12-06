@@ -98,8 +98,8 @@ def read_csv(path: Path) -> list[list[str]]:
         return list(csv.reader(f))
 
 
-def good_header(feat=False, no_rpc=False) -> dict:
-    exp = record.expected_unoq()
+def good_header(feat=False, no_rpc=False, candidate=None) -> dict:
+    exp = record.expected_unoq(candidate)
     h = {
         "fw": "unoq-detector",
         "m4_config": exp["m4_config"],
@@ -153,7 +153,9 @@ class UnoqMainTest(unittest.TestCase):
         det.setdefault("pidfile", str(self.pidfile))
         if "header" not in det:
             det["header"] = good_header(
-                feat="--feat" in args, no_rpc="--no-rpc" in args
+                feat="--feat" in args,
+                no_rpc="--no-rpc" in args,
+                candidate="r63" if "r63" in args else None,
             )
 
         def unoq_detector_argv(host, dargs):
@@ -437,14 +439,75 @@ class UnoqMainTest(unittest.TestCase):
                 self.assertEqual(self.sessions(), [])
 
     def test_u4b_feat_and_no_rpc_need_unoq(self):
-        out = io.StringIO()
-        with (
-            mock.patch.object(sys, "argv", ["record.py", "--feat"]),
-            contextlib.redirect_stderr(out),
-            self.assertRaises(SystemExit) as cm,
+        for argv in (["--feat"], ["--candidate", "r63"]):
+            with self.subTest(argv):
+                out = io.StringIO()
+                with (
+                    mock.patch.object(sys, "argv", ["record.py", *argv]),
+                    contextlib.redirect_stderr(out),
+                    self.assertRaises(SystemExit) as cm,
+                ):
+                    record.main()
+                self.assertIn("--unoq-detector", str(cm.exception.code))
+        # 候補は r63 だけ（argparse が止める。検出器を起動しない）
+        code, out = self.run_main("--cond", "water", "--candidate", "r64")
+        self.assertNotEqual(code, 0)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.sessions(), [])
+
+    def test_u14_candidate_r63(self):
+        """--candidate r63（plan #63 の 5 節）: 検出器に --model と R63 の値を渡し、
+        H 行を R63 の値で照らし、meta.json に candidate を書く。"""
+        fixed_eval, _, _ = record.analysis_modules()
+        code, out = self.run_main(
+            "--cond", "water", "--candidate", "r63", "--duration", "0.5"
+        )
+        self.assertEqual(code, 0, out)
+        (call,) = [c for c in self.calls if c[0] == "detector"]
+        dargs = call[2]
+        i = dargs.index("--model")
+        self.assertEqual(dargs[i + 1], "m4-t4mm-4.npz")
+        j = dargs.index("--expect-config")
+        self.assertEqual(dargs[j + 1], fixed_eval.R63_CONFIG)
+        r63 = record.m4_model_fields(fixed_eval.R63_MODEL)
+        self.assertEqual(dargs[dargs.index("--expect-sha256") + 1], r63["sha256"])
+        meta = json.loads((self.one() / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["candidate"], "r63")
+        self.assertEqual(meta["m4_config"], fixed_eval.R63_CONFIG)
+        self.assertEqual(meta["model"], r63)
+        self.assertIn("候補 r63", out)
+
+    def test_u15_candidate_header_mismatch_does_not_start(self):
+        """候補のときに M4 の H 行が来れば始めない（逆も）。"""
+        for args, h, want in (
+            (("--candidate", "r63"), good_header(), "R63_CONFIG（0053）"),
+            ((), good_header(candidate="r63"), "M4_CONFIG（0038）"),
         ):
-            record.main()
-        self.assertIn("--unoq-detector", str(cm.exception.code))
+            with self.subTest(args):
+                self.calls.clear()
+                code, out = self.run_main(
+                    "--cond", "water", *args, det={"header": h}
+                )
+                self.assertEqual(code, 1, out)
+                self.assertIn(want, out)
+                self.assertEqual(self.sessions(), [])
+        # 構成が同じで重みの sha256 だけが違う場合も
+        h = dict(good_header(candidate="r63"), model_sha256="0" * 64)
+        code, out = self.run_main(
+            "--cond", "water", "--candidate", "r63", det={"header": h}
+        )
+        self.assertEqual(code, 1, out)
+        self.assertIn("R63_MODEL（0053）", out)
+        self.assertEqual(self.sessions(), [])
+
+    def test_u16_default_meta_has_no_candidate(self):
+        code, out = self.run_main("--cond", "water", "--duration", "0.3")
+        self.assertEqual(code, 0, out)
+        (call,) = [c for c in self.calls if c[0] == "detector"]
+        self.assertNotIn("--model", call[2])
+        meta = json.loads((self.one() / "meta.json").read_text(encoding="utf-8"))
+        self.assertNotIn("candidate", meta)
+        self.assertNotIn("候補", out)
 
     def test_u5_precheck_failures_do_not_start(self):
         for label, kw in (
@@ -845,6 +908,56 @@ class CommandTest(unittest.TestCase):
             m4_infer.code_sha256(record.UNOQ_DEPLOY_DIR / n for n in names),
         )
 
+    def test_c6_candidate_values_come_from_fixed_eval(self):
+        """--candidate r63 の期待の値（0053 の R63-CONFIG・R63-MODEL）と --model。"""
+        fixed_eval, m4_infer, _ = record.analysis_modules()
+        m4 = record.expected_unoq()
+        self.assertNotIn("candidate", m4)
+        self.assertNotIn("model_name", m4)
+        exp = record.expected_unoq("r63")
+        self.assertEqual(exp["candidate"], "r63")
+        self.assertEqual(exp["m4_config"], fixed_eval.R63_CONFIG)
+        self.assertEqual(exp["model"], record.m4_model_fields(fixed_eval.R63_MODEL))
+        self.assertEqual(exp["model_name"], "m4-t4mm-4.npz")
+        self.assertIn(exp["model_name"], record.deploy_list())
+        self.assertEqual(
+            exp["model"]["sha256"],
+            m4_infer.sha256_file(record.REPO_DIR / exp["model"]["path"]),
+        )
+        # 配った先の名前（リンク）も同じ中身
+        self.assertEqual(
+            m4_infer.sha256_file(record.UNOQ_DEPLOY_DIR / exp["model_name"]),
+            exp["model"]["sha256"],
+        )
+        self.assertEqual(exp["code_sha256"], m4["code_sha256"])
+        args = record.detector_args("hw:CARD=Audio,DEV=0", True, True, exp)
+        cmd = record.unoq_detector_argv("h", args)[-1]
+        self.assertIn(
+            "--feat --no-rpc --model m4-t4mm-4.npz --expect-config "
+            f"'{fixed_eval.R63_CONFIG}' --expect-sha256 {exp['model']['sha256']}",
+            cmd,
+        )
+        replay = record.detector_args(None, False, True, exp, mode="--replay")
+        self.assertEqual(replay[:4], ["--replay", "--no-rpc", "--model", "m4-t4mm-4.npz"])
+        self.assertNotIn("--model", record.detector_args("hw:0", False, False, m4))
+        with self.assertRaises(SystemExit):
+            record.expected_unoq("r64")
+        # H の照合: 候補の期待に M4 の H は通らない（逆も）
+        def head(e):
+            return {
+                "fw": record.UNOQ_FW,
+                "m4_config": e["m4_config"],
+                "model_sha256": e["model"]["sha256"],
+                "code_sha256": e["code_sha256"],
+                "input": "replay",
+                "rpc": False,
+            }
+
+        self.assertIsNone(record.header_error(head(exp), exp, False, True, "replay"))
+        self.assertIsNone(record.header_error(head(m4), m4, False, True, "replay"))
+        self.assertIn("R63_CONFIG", record.header_error(head(m4), exp, False, True, "replay"))
+        self.assertIn("M4_CONFIG", record.header_error(head(exp), m4, False, True, "replay"))
+
     def test_c3_confirm_needs_tty(self):
         with mock.patch.object(sys, "stdin", io.StringIO("\n")):
             self.assertFalse(record.confirm_matrix_off())
@@ -964,6 +1077,50 @@ class SessionCheckTest(unittest.TestCase):
         self.assertTrue(any("e2e_ms" in ln and "40" in ln for ln in out))
         clock = next(ln for ln in out if ln.startswith("時計:"))
         self.assertTrue(clock.endswith("→ 当たらない"), clock)
+
+    def test_s7_candidate_r63_condition_7(self):
+        """--candidate r63（plan #63 の 5 節）: 条件 7 を R63 の構成・重み・
+        candidate で照らす。M4 の照合（既定）は候補のセッションを通さない。"""
+        fixed_eval, _, _ = record.analysis_modules()
+        r63 = {
+            "m4_config": fixed_eval.R63_CONFIG,
+            "model": record.m4_model_fields(fixed_eval.R63_MODEL),
+            "candidate": "r63",
+        }
+
+        def seven(cand, meta=None):
+            d = make_device_session(self.root, meta=meta or {})
+            try:
+                out = unoq_session_check.analyze(d, cand)
+            finally:
+                import shutil
+
+                shutil.rmtree(d)
+            text = "\n".join(out)
+            self.assertNotIn(MARK_PROB, text)
+            self.assertNotIn(MARK_FEAT, text)
+            return next(ln for ln in out if ln.startswith("7."))
+
+        line = seven("r63", r63)
+        self.assertTrue(line.endswith("当たらない"), line)
+        self.assertIn("すべて合う", line)
+        for cand, meta, want in (
+            (None, r63, "m4_config = 0038"),  # 候補のセッションを M4 として
+            ("r63", {}, "m4_config = 0053"),  # M4 のセッションを候補として
+            ("r63", {**r63, "candidate": None}, "candidate = r63"),
+            (
+                "r63",
+                {**r63, "model": {"path": "x", "sha256": "0" * 64}},
+                "model.sha256 = 0053",
+            ),
+        ):
+            with self.subTest(cand=cand, want=want):
+                line = seven(cand, meta)
+                self.assertTrue(line.endswith("→ 当たる"), line)
+                self.assertIn(want, line)
+        # 既定（M4）の文は前のまま
+        line = seven(None)
+        self.assertEqual(line, "7. 装置・構成・FEAT: すべて合う → 当たらない")
 
     def test_s5_rx_delay_rule_uses_delay_meas_only(self):
         # delay_meas 最大 = 40 + rx_extra

@@ -323,6 +323,9 @@ data/raw/20261030-120000_self_water/
 `heartbeat`（`interval_s` 0.5・`timeout_s` 2.0・書いた数 `sent`・書けなかった数 `write_errors`）。`threshold` は書かない。
 - ハートビート: `record.py` は検出器の標準入力に 0.5 秒ごとに改行 1 バイトを書く（音声ではない）。検出器（ライブ）は 2.0 秒以上何も届かなければ消灯して
   `heartbeat-timeout` で止まる（PC の Wi-Fi が切れたとき。人の決定 10/29）。
+- 候補のセッション（`record.py --unoq-detector --candidate r63`。#63、docs/decisions/0053）: `candidate` = `"r63"` を足す（候補のときだけ。M4 のセッションには
+  このキーが無い）。`m4_config` は 0053 の `R63-CONFIG`（M4-CONFIG の後ろに ` arch=t4mm`）、`model` は 0053 の `R63-MODEL`
+  （`{"path": "analysis/models/m4-t4mm-4.npz", "sha256": …}`）。検出器には `--model m4-t4mm-4.npz` を渡す（`remote_command` に残る）。ほかのキーは M4 と同じ。
 
 ### 検出器の標準出力の行（`detector.py`。1 行 = 空白区切り）
 
@@ -365,3 +368,4 @@ DETECT / FEAT と `detect.csv`・`feat.csv`・検出器の `meta.json` の追記
 咽喉マイクのセッション（`throat.wav`・`throat_chunks.csv`・`fw` = `pc-throat`）の追記も既存のファイル・列・単位・フレーム形式を変えていないので、
 変換は要らない（docs/decisions/0029）。
 装置のセッション（`fw` = `unoq-detector`、`detect_rx.csv`。#47）の追記も既存のファイル・列・単位・フレーム形式を変えていないので、変換は要らない。
+候補のセッションの `meta.json` の `candidate`（#63、docs/decisions/0053）もキーを足しただけで、既存のファイル・列・単位を変えていないので、変換は要らない。

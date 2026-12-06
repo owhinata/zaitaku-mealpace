@@ -4,7 +4,12 @@
   cd ~/zaitaku-mealpace-device && exec env OPENBLAS_NUM_THREADS=1 \\
       OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python3 -u -B detector.py \\
       --live [--device <PCM 名>] [--feat] [--no-rpc] \\
+      [--model <重みの名前>] \\
       --expect-config '<M4-CONFIG>' --expect-sha256 <sha256>
+  --model はこのディレクトリの重みの名前（MODEL_NAMES。DEPLOY_FILES の .npz）だけ
+  を受け、パスは受けない。既定は m4-0038.npz（M4、0038）。R63 の候補は
+  --model m4-t4mm-4.npz と 0053 の R63-CONFIG・R63-MODEL の sha256（Issue #63。
+  tools/record.py --unoq-detector --candidate r63 が渡す）。
   再生（一致の確かめ。PC の学習用の記録の音声を標準入力で受ける。書かない）:
       ... detector.py --replay --no-rpc [--feat] --expect-config ... --expect-sha256 ...
   照合だけ: ... detector.py --selftest --expect-config ... --expect-sha256 ...
@@ -18,7 +23,7 @@
   先頭 12 桁、終わりに窓の数と失敗の数を 1 行ずつ出す（窓ごとの値は出さない）。
 
 手順: 照合（features_np_ref.npz との差 1e-5、im2col の新旧の差 1e-6）→ 重み
-（m4-0038.npz）の sha256 と構成の照合（違えば消灯のまま 2 で終わる）→ 試しの推論
+（--model。既定 m4-0038.npz）の sha256 と構成の照合（違えば消灯のまま 2 で終わる）→ 試しの推論
 1 回 → H 行 → RPC を開いて消灯（--no-rpc なら開かない）→ 入力を開く → 回る。
 1 窓: 48 kHz の L（ch0）→ Decimate3 → / 32768 → float32 → 16 kHz のリング
 （16000 サンプル、メモリだけ）→ 4000 サンプルごとに m4_infer.Detector.step →
@@ -92,7 +97,11 @@ import m4_infer
 import mcu_rpc
 
 HERE = Path(__file__).resolve().parent
-MODEL_PATH = HERE / "m4-0038.npz"
+# --model で選べる重みの名前（DEPLOY_FILES の .npz と同じ。テストで確かめる）。
+# 既定は M4（0038）。m4-t4mm-4.npz は R63 の候補（docs/decisions/0053）
+DEFAULT_MODEL = "m4-0038.npz"
+MODEL_NAMES = (DEFAULT_MODEL, "m4-t4mm-4.npz")
+MODEL_PATH = HERE / DEFAULT_MODEL
 FW = "unoq-detector"
 WINDOW = fnp.WINDOW_SAMPLES  # 16000
 HOP16 = 4000  # 0.25 秒（16 kHz）
@@ -586,6 +595,20 @@ def header(model_sha, a, model):
 # --- 本体 ---
 
 
+def model_name(text):
+    """--model の値。MODEL_NAMES の名前だけ（パスの区切り・.. を含むものは
+    受けない）。"""
+    if "/" in text or "\\" in text or os.sep in text or ".." in text:
+        raise argparse.ArgumentTypeError(
+            f"--model は名前だけ（パスを含めない）: {text!r}"
+        )
+    if text not in MODEL_NAMES:
+        raise argparse.ArgumentTypeError(
+            f"--model は {' / '.join(MODEL_NAMES)} のどれか: {text!r}"
+        )
+    return text
+
+
 def parse_args(argv):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     mode = ap.add_mutually_exclusive_group(required=True)
@@ -597,6 +620,8 @@ def parse_args(argv):
     ap.add_argument("--no-rpc", action="store_true")
     # 単独モード（0050）: 標準入力・標準出力を使わない。目安だけ
     ap.add_argument("--standalone", action="store_true")
+    # 重みの名前（このディレクトリの中。パスは受けない）。照合は --expect-* のまま
+    ap.add_argument("--model", type=model_name, default=DEFAULT_MODEL)
     ap.add_argument("--expect-config", required=True)
     ap.add_argument("--expect-sha256", required=True)
     a = ap.parse_args(argv)
@@ -623,14 +648,16 @@ def main(
     live_argv=None,
     stdin_fd=None,
     stdout=None,
-    model_path=MODEL_PATH,
+    model_path=None,
     swaps_path=None,
 ):
     """終了コードを返す（sys.exit しない）。open_link・live_argv・stdin_fd・
     stdout・model_path・swaps_path はテストのときだけ差し替える（CLI からは
-    変えられない）。"""
+    変えられない）。model_path が None なら HERE / --model（既定 m4-0038.npz）。"""
     t0_ns = time.monotonic_ns()
     a = parse_args(argv)
+    if model_path is None:
+        model_path = HERE / a.model
     if a.live:
         try:
             audio_in.check_device(a.device)

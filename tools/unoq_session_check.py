@@ -2,7 +2,9 @@
 """装置のセッション（fw = unoq-detector）の採否の材料を出す（Issue #47、plan #47 の
 9 節。docs/decisions/0037 の 5 の捨てる条件（装置）1〜9）。
 
-使い方: .venv/bin/python tools/unoq_session_check.py data/raw/<セッション>
+使い方: .venv/bin/python tools/unoq_session_check.py data/raw/<セッション> [--candidate r63]
+  --candidate r63（Issue #63、docs/decisions/0053）: 条件 7 の構成と重みを
+  R63-CONFIG・R63-MODEL と照らし、meta.json の candidate が r63 であることも見る。
 
 読むもの: detect.csv と feat.csv の最初の 2 列（t_ms・window_t_ms）だけ（行の列の
 数は数えるが、3 列目以降を数として読まない・出さない）、feat.csv のヘッダ（次元の
@@ -108,7 +110,7 @@ def clock_verdict(end: dict) -> str:
     return f"{rule} → {_hit(hit)}"
 
 
-def analyze(d: Path) -> list[str]:
+def analyze(d: Path, candidate: str | None = None) -> list[str]:
     fixed_eval, _, features_np = record.analysis_modules()
     meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
     out = [f"セッション: {d.name}"]
@@ -211,13 +213,23 @@ def analyze(d: Path) -> list[str]:
         f"6. 記録の範囲の終わり（{t1} ms）の {END_S_MS / 1000:g} 秒以内の s: "
         f"{len(late)} 個 → {_hit(bool(late))}"
     )
-    # 7. 装置・構成・FEAT
+    # 7. 装置・構成・FEAT（候補のときは 0053 の R63-CONFIG・R63-MODEL と candidate）
     model = meta.get("model") or {}
-    want_sha = record.m4_model_fields(fixed_eval.M4_MODEL)["sha256"]
+    if candidate == "r63":
+        src = "0053"
+        want_config, want_model = fixed_eval.R63_CONFIG, fixed_eval.R63_MODEL
+    else:
+        src = "0038"
+        want_config, want_model = fixed_eval.M4_CONFIG, fixed_eval.M4_MODEL
+    want_sha = record.m4_model_fields(want_model)["sha256"]
     checks = {
         "fw = unoq-detector": meta.get("fw") == record.UNOQ_FW,
-        "m4_config = 0038": meta.get("m4_config") == fixed_eval.M4_CONFIG,
-        "model.sha256 = 0038": model.get("sha256") == want_sha,
+        f"m4_config = {src}": meta.get("m4_config") == want_config,
+        f"model.sha256 = {src}": model.get("sha256") == want_sha,
+    }
+    if candidate is not None:
+        checks[f"candidate = {candidate}"] = meta.get("candidate") == candidate
+    checks |= {
         "FEAT あり": has_feat,
         "FEAT の次元 82": f_dims == 82 and feat_cols <= {84},
         "feature_names = 82 の並び": meta.get("feature_names")
@@ -288,8 +300,15 @@ def analyze(d: Path) -> list[str]:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("session", type=Path)
+    ap.add_argument(
+        "--candidate",
+        default=None,
+        choices=record.UNOQ_CANDIDATES,
+        help="候補のセッション（r63: 条件 7 を 0053 の R63-CONFIG・R63-MODEL と "
+        "meta.json の candidate で照らす）。省けば M4（0038）",
+    )
     a = ap.parse_args(argv)
-    for ln in analyze(a.session):
+    for ln in analyze(a.session, a.candidate):
         print(ln)
     return 0
 

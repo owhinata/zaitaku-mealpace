@@ -3,7 +3,9 @@
 （Issue #47、plan #47 の 8 節）。
 
 使い方（リポジトリの root から）:
-  .venv/bin/python tools/unoq_replay_check.py data/raw/<学習用 meal> [--host H] [--feat]
+  .venv/bin/python tools/unoq_replay_check.py data/raw/<学習用 meal> [--host H] [--feat] [--candidate r63]
+  --candidate r63（Issue #63、docs/decisions/0053）: 検出器に --model m4-t4mm-4.npz と
+  R63-CONFIG・R63-MODEL の値を渡し、PC も同じ重みで計算し直す。
 
 対象は docs/decisions/0037 の M4-TRAIN にある学習用 meal（fw = pc-throat）だけ。
 それ以外の名前は、フォルダの中を開く前に止まる（評価側を開かない）。
@@ -258,10 +260,17 @@ def main(argv=None) -> int:
     ap.add_argument("session", type=Path)
     ap.add_argument("--host", default=record.THROAT_DEFAULT_HOST)
     ap.add_argument("--feat", action="store_true")
+    ap.add_argument(
+        "--candidate",
+        default=None,
+        choices=record.UNOQ_CANDIDATES,
+        help="候補の構成と重みで照らす（r63: 検出器に --model m4-t4mm-4.npz、"
+        "PC は analysis/models/m4-t4mm-4.npz）。省けば M4（0038）",
+    )
     a = ap.parse_args(argv)
     m = modules()
     check_target(a.session, m)
-    exp = record.expected_unoq()
+    exp = record.expected_unoq(a.candidate)
     args = record.detector_args(None, a.feat, True, exp, mode="--replay")
     argv_ssh = record.unoq_detector_argv(a.host, args)
     t0 = time.monotonic()

@@ -207,7 +207,9 @@ def tearDownModule():
     _SWAP_TMP.cleanup()
 
 
-def run_child(dev, pcm, *extra, sha=M4_SHA, stdout=subprocess.PIPE, cwd=None):
+def run_child(
+    dev, pcm, *extra, sha=M4_SHA, stdout=subprocess.PIPE, cwd=None, cfg=CFG
+):
     """別のプロセスの detector.py --replay。(returncode, stdout の行, stderr)。"""
     env = dict(os.environ)
     tmpdir = tempfile.mkdtemp()
@@ -222,7 +224,7 @@ def run_child(dev, pcm, *extra, sha=M4_SHA, stdout=subprocess.PIPE, cwd=None):
                 "--no-rpc",
                 *extra,
                 "--expect-config",
-                CFG,
+                cfg,
                 "--expect-sha256",
                 sha,
             ],
@@ -431,6 +433,124 @@ class ReplayTest(unittest.TestCase):
         p.stderr.close()
         self.assertEqual(rc, 4, err)
         self.assertIn("標準出力が詰まった", err)
+
+
+class ModelOptionTest(unittest.TestCase):
+    """--model（plan #63 のステップ 5）: DEPLOY_FILES の重みの名前だけを受け、
+    照合（--expect-config・--expect-sha256）はそのまま働く。"""
+
+    T4MM = "m4-t4mm-4.npz"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.f = fixture()
+        fixed_eval, _, _ = record.analysis_modules()
+        cls.r63_cfg = fixed_eval.R63_CONFIG
+        cls.r63_sha = record.m4_model_fields(fixed_eval.R63_MODEL)["sha256"]
+
+    def test_m1_names_are_the_deployed_npz(self):
+        npz = sorted(n for n in deploy_files() if n.endswith(".npz"))
+        npz.remove("features_np_ref.npz")
+        self.assertEqual(sorted(detector.MODEL_NAMES), npz)
+        self.assertEqual(detector.DEFAULT_MODEL, "m4-0038.npz")
+        self.assertEqual(detector.MODEL_PATH, HERE / "m4-0038.npz")
+        for n in detector.MODEL_NAMES:
+            self.assertTrue((HERE / n).is_file(), n)
+        self.assertEqual(m4_infer.sha256_file(HERE / self.T4MM), self.r63_sha)
+
+    def test_m2_parse_args(self):
+        base = ["--replay", "--expect-config", CFG, "--expect-sha256", M4_SHA]
+        self.assertEqual(detector.parse_args(base).model, "m4-0038.npz")
+        a = detector.parse_args(base + ["--model", self.T4MM])
+        self.assertEqual(a.model, self.T4MM)
+        for bad in (
+            "../m4-0038.npz",
+            "./m4-0038.npz",
+            str(HERE / "m4-0038.npz"),
+            "sub/m4-t4mm-4.npz",
+            "sub\\m4-t4mm-4.npz",
+            "features_np_ref.npz",
+            "m4-0038",
+            "",
+        ):
+            with self.subTest(bad), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    detector.parse_args(base + ["--model", bad])
+
+    def test_m3_t4mm_replay_matches_pc(self):
+        rc, lines, err, before, after = run_child(
+            self.f.dev,
+            self.f.pcm,
+            "--model",
+            self.T4MM,
+            sha=self.r63_sha,
+            cfg=self.r63_cfg,
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(before, after)
+        h = json.loads(lines[0][2:])
+        self.assertEqual(h["m4_config"], self.r63_cfg)
+        self.assertEqual(h["model_sha256"], self.r63_sha)
+        self.assertEqual(h["code_sha256"], record.local_code_sha256())
+        dev = urc.collect(lines)
+        model = m4_infer.load_model(HERE / self.T4MM)
+        pc = urc.recompute(self.f.wav, model, False)
+        res = urc.compare(dev, pc, False)
+        self.assertTrue(res["ok"], {k: v for k, v in res.items() if k != "prob"})
+        self.assertLessEqual(res["prob_max_diff"], 1e-5)
+        self.assertEqual(res["positive_mismatch"], 0)
+        self.assertEqual(res["led_mismatch"], 0)
+
+    def test_m4_mismatch_stops_with_2(self):
+        """重みと期待の組が合わなければ 2（H を出さない）。"""
+        for extra, cfg, sha in (
+            (("--model", self.T4MM), CFG, M4_SHA),
+            (("--model", self.T4MM), CFG, self.r63_sha),
+            (("--model", self.T4MM), self.r63_cfg, M4_SHA),
+            ((), self.r63_cfg, self.r63_sha),
+            (("--model", "m4-0038.npz"), self.r63_cfg, self.r63_sha),
+        ):
+            with self.subTest(extra=extra, cfg=cfg[-9:], sha=sha[:4]):
+                r = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        str(self.f.dev / "detector.py"),
+                        "--selftest",
+                        *extra,
+                        "--expect-config",
+                        cfg,
+                        "--expect-sha256",
+                        sha,
+                    ],
+                    capture_output=True,
+                    timeout=120,
+                )
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertEqual(r.stdout, b"")
+
+    def test_m5_selftest_t4mm(self):
+        r = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(self.f.dev / "detector.py"),
+                "--selftest",
+                "--model",
+                self.T4MM,
+                "--expect-config",
+                self.r63_cfg,
+                "--expect-sha256",
+                self.r63_sha,
+            ],
+            capture_output=True,
+            timeout=120,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, b"")
+        err = r.stderr.decode()
+        self.assertIn("重みの sha256: 一致", err)
+        self.assertIn("構成（M4-CONFIG）: 一致", err)
 
 
 class SwapDumpTest(unittest.TestCase):
@@ -1130,6 +1250,8 @@ class StandaloneTest(unittest.TestCase):
         self.assertIn("-B", args)
         self.assertNotIn("--feat", args)
         self.assertNotIn("--no-rpc", args)
+        # 単独モードの重みは既定の m4-0038.npz のまま（plan #63 の 0 節）
+        self.assertFalse(any(x.startswith("--model") for x in args))
         self.assertNotIn("ExecStartPre", keys)
         self.assertEqual(keys["After"], ["sound.target"])
         for k, v in (

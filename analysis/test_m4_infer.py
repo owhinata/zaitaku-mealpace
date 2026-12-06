@@ -245,5 +245,167 @@ class DetectorTest(unittest.TestCase):
             det.step(X[1], 1000)
 
 
+CFG_T4MM = CFG + " arch=t4mm"
+T4MM_MODEL_PATH = HERE / "models" / "m4-t4mm-4.npz"
+
+
+def synthetic_t4mm(seed: int = 0) -> dict:
+    """t4mm の合成の重みの配列（学習済みではない。load_model の形）。"""
+    cfg = m4_infer.parse_config(CFG_T4MM)
+    rng = np.random.default_rng(seed)
+    a = {"config": np.array(CFG_T4MM), "format": np.array(1)}
+    for s in cfg["seeds"]:
+        p = fnp.random_t4mm(rng)
+        for k in m4_infer.T4MM_SHAPES:
+            a[f"s{s}/{k}"] = p[k]
+        a[f"s{s}/fc.bias"] = np.array([0.5], np.float32)
+        a[f"s{s}/fc.weight"] = (p["fc.weight"] * 30).astype(np.float32)
+        a[f"s{s}/mean"] = rng.normal(-8, 1, 40)
+        a[f"s{s}/std"] = 1 + rng.random(40)
+    return a
+
+
+class T4mmTest(unittest.TestCase):
+    """R63 の候補の構造 t4mm（docs/decisions/0053、plan #63 のステップ 5）。"""
+
+    def test_parse_config(self):
+        base = m4_infer.parse_config(CFG)
+        self.assertNotIn("arch", base)  # arch の無い文の戻り値は前のまま
+        self.assertEqual(m4_infer.config_arch(base), "base")
+        got = m4_infer.parse_config(CFG_T4MM)
+        self.assertEqual(got, {**base, "arch": "t4mm"})
+        self.assertEqual(m4_infer.config_arch(got), "t4mm")
+        self.assertIs(m4_infer.cnn_shapes(got), m4_infer.T4MM_SHAPES)
+        self.assertIs(m4_infer.cnn_shapes(base), m4_infer.CNN_SHAPES)
+        self.assertIs(m4_infer.cnn_forward_of(got), fnp.t4mm_forward)
+        self.assertIs(m4_infer.cnn_forward_of(base), fnp.cnn_forward)
+        lr = (
+            "set=a52 classifier=lr seeds=- hard_negative=none post=none"
+            " threshold=0.50 enter=- exit=- cap_s=none refractory_s=none"
+        )
+        for bad in (
+            CFG + " arch=mm",
+            CFG + " arch=tcmm",
+            CFG + " arch=base",
+            CFG + " arch=",
+            CFG + " arch=t4mm arch=t4mm",
+            "arch=t4mm " + CFG,
+            CFG.replace(" post=", " arch=t4mm post="),
+            CFG_T4MM + " ",
+            lr + " arch=t4mm",
+        ):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                m4_infer.parse_config(bad)
+
+    def test_load_model_checks_keys_and_shapes(self):
+        a = synthetic_t4mm()
+        cfg = m4_infer._check_arrays(a)
+        self.assertEqual(cfg["arch"], "t4mm")
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "t.npz"
+            np.savez(p, **a)
+            m = m4_infer.load_model(p)
+        self.assertEqual(m["config"], CFG_T4MM)
+        broken = {
+            "conv4 が無い": {k: v for k, v in a.items() if "conv4" not in k},
+            "fc が base の形": {
+                **a,
+                **{
+                    f"s{s}/fc.weight": np.zeros((1, 32), np.float32)
+                    for s in (0, 1, 2)
+                },
+            },
+            "conv4 の型": {**a, "s1/conv4.bias": a["s1/conv4.bias"].astype("f8")},
+            "base の重みに arch=t4mm": {
+                **synthetic_model()["arrays"],
+                "config": np.array(CFG_T4MM),
+            },
+        }
+        for name, b in broken.items():
+            with self.subTest(name), self.assertRaises(SystemExit):
+                m4_infer._check_arrays(b)
+        # t4mm の重みに arch の無い文（base の鍵と合わない）
+        with self.assertRaises(SystemExit):
+            m4_infer._check_arrays({**a, "config": np.array(CFG)})
+
+    def test_candidate_file_matches_m4_arch(self):
+        """m4-t4mm-4.npz を m4_infer.load_model で読み、m4_arch.model_prob と
+        同じ確率（入力は乱数。録音は使わない。値は出さない）。"""
+        import fixed_eval, m4_arch
+
+        self.assertEqual(
+            m4_infer.sha256_file(T4MM_MODEL_PATH), fixed_eval.r63_model_sha256()
+        )
+        m = m4_infer.load_model(T4MM_MODEL_PATH)
+        self.assertEqual(m["config"], fixed_eval.R63_CONFIG)
+        self.assertEqual(m["cfg"]["arch"], "t4mm")
+        ref = m4_arch.load_model(T4MM_MODEL_PATH)
+        X = (
+            np.random.default_rng(7)
+            .normal(-8, 2, (300, 98, 40))
+            .astype(np.float32)
+        )
+        np.testing.assert_array_equal(
+            m4_infer.model_prob(m, X), m4_arch.model_prob(ref, X)
+        )
+        # 1 窓ずつでも同じ式（Detector の経路）
+        one = np.array([m4_infer.model_prob(m, x[None])[0] for x in X[:20]])
+        np.testing.assert_allclose(one, m4_arch.model_prob(ref, X[:20]), atol=1e-6)
+
+    def test_m4_0038_values_unchanged(self):
+        """base の重み（m4-0038）の確率は t4mm を足す前の式（cnn_forward）と同じ。"""
+        m = m4_infer.load_model(M4_MODEL_PATH)
+        self.assertNotIn("arch", m["cfg"])
+        X = np.random.default_rng(8).normal(-8, 2, (40, 98, 40)).astype(np.float32)
+        a = m["arrays"]
+        probs = []
+        for s in (0, 1, 2):
+            params = {k: a[f"s{s}/{k}"] for k in m4_infer.CNN_SHAPES}
+            Z = ((X - a[f"s{s}/mean"]) / a[f"s{s}/std"]).astype(np.float32)
+            probs.append(fnp.cnn_forward(params, Z))
+        np.testing.assert_array_equal(
+            m4_infer.model_prob(m, X), postprocess.ensemble_mean(probs)
+        )
+
+
+class T4mmDetectorTest(unittest.TestCase):
+    """Detector を t4mm の重みで通す（DetectorTest と同じ照合）。"""
+
+    run_stepwise = DetectorTest.run_stepwise
+    batch = DetectorTest.batch
+    check = DetectorTest.check
+
+    def test_candidate_matches_batch(self):
+        model = m4_infer.load_model(T4MM_MODEL_PATH)
+        self.check(model, windows(24, 9))
+        self.check(model, windows(8, 10), feat=True)
+
+    def test_synthetic_t4mm_goes_positive_and_back(self):
+        """合成の重み（正の畳み込みと、窓の対数メルから決めた fc）で陽性・陰性の
+        両方と緑（2）を通る（経路の確かめ）。"""
+        X = windows(60, 3)
+        M = np.stack([fnp.mfe40(x) for x in X])
+        a = synthetic_t4mm(1)
+        for s in (0, 1, 2):
+            for k in m4_infer.T4MM_SHAPES:
+                key = f"s{s}/{k}"
+                a[key] = np.abs(a[key]) if k.endswith("weight") else a[key] * 0
+            p = {k: a[f"s{s}/{k}"] for k in m4_infer.T4MM_SHAPES}
+            Z = ((M - a[f"s{s}/mean"]) / a[f"s{s}/std"]).astype(np.float32)
+            q = np.clip(fnp.t4mm_forward(p, Z), 1e-9, 1 - 1e-9)
+            z = np.log(q / (1 - q))
+            gain = 10.0 / z.std()
+            a[f"s{s}/fc.weight"] = (p["fc.weight"] * gain).astype(np.float32)
+            a[f"s{s}/fc.bias"] = np.array([-gain * np.median(z)], np.float32)
+        model = {
+            "config": CFG_T4MM,
+            "cfg": m4_infer._check_arrays(a),
+            "arrays": a,
+        }
+        p, pos, led = self.check(model, windows(60, 3))
+        self.assertTrue(pos.any() and not pos.all())
+        self.assertIn(2, led)
+
+
 if __name__ == "__main__":
     unittest.main()
