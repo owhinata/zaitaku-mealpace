@@ -17,7 +17,8 @@ M4 の構成（#45、docs/decisions/0038）の機械が読む行の定数 M4_CON
 照合の関数も置く（ステップ 1 では None。値は 0038 と同じコミットで入れる）。
 
 R63（#63、docs/decisions/0053）の機械が読む行の定数 R63_*、照合の関数と学習側の
-検査（assert_r63_train）も置く。M4 の定数・検査は変えない。
+検査（assert_r63_train）、評価側の検査（assert_r63_eval。採点の入口
+r63_final_eval.py が使う）も置く。M4 の定数・検査は変えない。
 """
 
 from __future__ import annotations
@@ -398,3 +399,68 @@ def assert_r63_train(train_names: Sequence[str], extra_names: Sequence[str]) -> 
                 f"{R63_DECISION} の評価側の窓（{_dash(R63_EVAL_FROM)} から）の名前が"
                 f"学習側にあります: {', '.join(inside)}"
             )
+
+
+# R63 の評価側は 1 本（0053 の 6.1。docs/evaluation.md 21 行目からの記録した逸脱）
+R63_EVAL_N = 1
+R63_EVAL_SUFFIX = "_self_meal"
+
+
+def r63_eval_pending() -> list:
+    """評価側の定数のうち、まだ None（0053 の仮の文）のものの名前。"""
+    return [
+        k
+        for k in ("R63_EVAL_FROM", "R63_EVAL_TO", "R63_EXPECTED_EVAL", "R63_EVAL_PROC")
+        if globals()[k] is None
+    ]
+
+
+def assert_r63_eval(eval_names: Sequence[str]) -> None:
+    """R63 の評価側の一覧の検査（0053 の 6）。名前だけを見て、データを開かない。
+
+    次のどれかで止まる: (i) 評価側の窓・一覧・手順の定数に None（0053 の仮の文）が
+    ある、(ii) eval_names が R63_EXPECTED_EVAL と並びまで一致しない、(iii) 本数が
+    R63_EVAL_N（1）でない、(iv) self の meal の名前でない、(v) 日付が窓
+    （R63_EVAL_FROM〜R63_EVAL_TO）の外、窓の初日が学習の締め以前、(vi) M4 の学習側・
+    評価側・R63 の足す録音の名前がある。"""
+    names = list(eval_names)
+    pending = r63_eval_pending()
+    if pending:
+        raise SystemExit(
+            f"{R63_DECISION} の評価側の窓・一覧・手順（R63-EVAL-WINDOW・R63-EVAL・"
+            f"R63-EVAL-PROC）がまだ未定です（{', '.join(pending)}）。埋めてから開く"
+        )
+    if tuple(names) != tuple(R63_EXPECTED_EVAL):
+        raise SystemExit(
+            f"評価側の一覧が {R63_DECISION} の R63-EVAL と一致しません（名前と並び）。\n"
+            "与えた: " + (" ".join(names) or "（なし）") + "\n"
+            "R63-EVAL: " + " ".join(R63_EXPECTED_EVAL)
+        )
+    if len(names) != R63_EVAL_N:
+        raise SystemExit(
+            f"{R63_DECISION} の評価側は {R63_EVAL_N} 本です（{len(names)} 本）"
+        )
+    bad = [n for n in names if not n.endswith(R63_EVAL_SUFFIX)]
+    if bad:
+        raise SystemExit(
+            f"{R63_DECISION} の評価側は self の meal です: {', '.join(bad)}"
+        )
+    if not R63_EVAL_FROM > R63_TRAIN_CUTOFF or not R63_EVAL_FROM <= R63_EVAL_TO:
+        raise SystemExit(
+            f"{R63_DECISION} の評価側の窓（{_dash(R63_EVAL_FROM)}〜{_dash(R63_EVAL_TO)}）が"
+            f"学習の締め（{_dash(R63_TRAIN_CUTOFF)}）の後の正しい範囲ではありません"
+        )
+    out = [n for n in names if not R63_EVAL_FROM <= _day(n) <= R63_EVAL_TO]
+    if out:
+        raise SystemExit(
+            f"{R63_DECISION} の評価側の窓（{_dash(R63_EVAL_FROM)}〜"
+            f"{_dash(R63_EVAL_TO)}）の外のセッションがあります: {', '.join(out)}"
+        )
+    train = set(M4_EXPECTED_TRAIN or ()) | set(M4_EXPECTED_EVAL or ()) | set(
+        R63_TRAIN_EXTRA
+    )
+    hit = [n for n in names if n in train]
+    if hit:
+        raise SystemExit(
+            f"M4 の学習側・評価側か R63 の足す録音の名前が R63 の評価側にあります: {', '.join(hit)}"
+        )

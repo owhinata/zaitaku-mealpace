@@ -339,6 +339,31 @@ data/raw/20261030-120000_self_water/
   `rpc_errors`、`anchor_spread_ms`、`clock_drift_min_ms`、`clock_drift_max_ms`、`queue_max`、`cpu_s`、`arecord_cpu_s`、`wall_s`。
 - H・E の値は数・文字列・真偽・文字列の配列だけ。再生モード（`--replay`。標準入力の音声。一致の確かめだけ）では `anchor` = 0 で、時計の診断値に意味は無い。
 
+## AudioStudio の録音（`data/raw/studio/<名前>/`。#63、docs/decisions/0053 の 2〜4）
+
+作者の別リポジトリ xiao-esp32s3 の PC アプリ AudioStudio で録った、R63 の学習用の録音（被験者 `self` だけ）。セッションのフォルダではない
+（名前は `YYYYMMDD-HHMMSS` だけで、`<subject>_<cond>` も `meta.json` も無い）。`data/raw/` の直下の `studio/` にまとめて置き、`.gitignore` の
+`data/raw/` の規則に掛かる（コミットしない）。
+
+```
+data/raw/studio/20261128-135739/
+  20261128-135739.wav         16 kHz、mono、16 bit（UNO Q で間引いて 16 bit に丸めた値。下の「経路」）
+  20261128-135739.marks.csv   sample, seconds, kind, probability, text
+```
+
+- 1 録音 = 1 ディレクトリ。中は WAV 1 つと、同じ名前の `<名前>.marks.csv` 1 つだけ（取り込みはこの 2 つだけをコピーする。`r63_train.py` は
+  WAV が 1 つでない・中に通常のファイルでないもの（リンクなど）がある・ディレクトリ自体がリンクなら止まる）。
+- `.marks.csv`（AudioStudio の印。1 行 = 1 つの印）: `sample`（WAV の標本の番号、16 kHz）、`seconds`（= `sample` ÷ 16000）、`kind`、`probability`、`text`。
+  `kind` は `swallow`（S。人が押した飲み込み）・`false`（F。直前の目安が誤りだったという人の印）・`indication`（I。録音中に動いていたモデルの目安）・
+  `other`・`setup`（録音中に動かした検出器の設定。`text` に入る）。`other`・`setup` はラベルにしない。
+- ラベルの読み（0053 の 4、`analysis/studio.py`）: 飲み込み = F の付かない I ＋ S（S は I の −2〜+3 秒にあれば同じ飲み込み）。I は録音中のモデルの出力なので、
+  ラベルが当時のモデルに依存する（F を付け忘れた I は陽性になる）。学習の陽性の窓は `--studio-pos=-0.25:0.75`（窓の中心が `[t − 0.25, t + 0.75]`）。
+- 経路（0053 の 3）: AudioStudio が ssh で UNO Q の `~/audiostudio-unoq/audio_stream.py` を `flock`（検出器と同じロック）の下で起動し、`arecord`（48 kHz・2 ch）の
+  左 ch を `features_np.decimate3` と同じ 61 タップで 16 kHz に間引き、16 bit に丸めて標準出力で PC に流す。PC の AudioStudio が WAV と印を書く。UNO Q は
+  ディスクに音声を書かない。記録の間、検出器のプログラムは動かない。
+- 読むのは `analysis/r63_train.py` の `--extra`（0053 の `R63-TRAIN-EXTRA` の 6 本だけ）と `--test`（参考）だけ。`split.py`・`m4_compare.list_train`・
+  `evaluate_detector.scan_root` は `studio/` を読まずに飛ばす（`split.SKIP_DIRS`）。評価には使わない（R63 の評価は装置のセッション。0053 の 6）。
+
 ## シリアルのフレーム形式（装置 → PC）
 
 ```
@@ -367,5 +392,7 @@ DETECT / FEAT と `detect.csv`・`feat.csv`・検出器の `meta.json` の追記
 開始時の合図（PC → 装置の `M`、docs/decisions/0006 の追記）もファイル・列・単位・フレーム形式を変えていないので、変換は要らない。
 咽喉マイクのセッション（`throat.wav`・`throat_chunks.csv`・`fw` = `pc-throat`）の追記も既存のファイル・列・単位・フレーム形式を変えていないので、
 変換は要らない（docs/decisions/0029）。
+AudioStudio の録音（`data/raw/studio/`）と候補のセッションの `candidate` の追記も、既存のファイル・列・単位・フレーム形式を変えていないので、
+変換は要らない（docs/decisions/0053）。
 装置のセッション（`fw` = `unoq-detector`、`detect_rx.csv`。#47）の追記も既存のファイル・列・単位・フレーム形式を変えていないので、変換は要らない。
 候補のセッションの `meta.json` の `candidate`（#63、docs/decisions/0053）もキーを足しただけで、既存のファイル・列・単位を変えていないので、変換は要らない。

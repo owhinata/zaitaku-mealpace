@@ -624,6 +624,40 @@ r63_train.py に残したもの（学習の本体は xiao のまま）: `check_i
 取り込まなかったファイル: `m4_variant.py`・`m4_shift.py`・`mains_spike.py` とそのテスト、`mel40_htk_200_4000.npy`・`mel40_htk_500_4000.npy`、
 `features_np.py`・`m4_infer.py`・`make_features_np_consts.py` の set の分岐（装置と共有のコード。t4mm の装置側の対応は plan #63 のステップ 5）、ほかの重み。
 
+## R63 の評価側の採点（`r63_final_eval.py`。#63）
+
+決定は `docs/decisions/0053-r63-t4mm-candidate-and-new-eval.md` の 6（候補・評価側の窓と本数・1 回だけ）。手順と定義は 0041 の 2〜7 をそのまま当てる
+（記録の範囲は `o start` から、採点するのは装置の `detect.csv` の `positive`、装置と PC の一致、切り分け、FEAT は使わない、`prob` の内訳はしない）。
+`m4_final_eval.py` の読み込み・範囲・一致・切り分けの関数（`load_events`・`load_detect`・`load_feat_times`・`load_session`・`in_range`・`agreement`・`breakdown`、
+`check_git`・`check_folders`、出力の失敗の扱い）をそのまま呼び、定数と照合を R63 にした入口。`m4_final_eval.py` は変えていない。
+
+```
+python analysis/r63_final_eval.py data/raw <R63-EVAL の名前>     # 引数は root と評価側の 1 本の名前だけ
+```
+
+- **評価側は 1 本**（0053 の 6.1。`docs/evaluation.md` 21 行目からの記録した逸脱）。`evaluate.aggregate`（`MIN_SESSIONS` = 3）を通さず、
+  `evaluate.event_metrics` のセッションの数字と、`aggregate` と同じ定義の混同行列（TP = 検出、FN = `s` − 検出、FP = 誤検出の回数。TN は出さない）を出す。
+  `evaluate.MIN_SESSIONS` と M4 の入口の挙動は変えない。
+- **印の前に止まる条件**（評価側のファイルを 1 つも開かない。印も作らない）: `m4_final_eval.py` と同じ git の検査、0037・0041・0053 が無い・追跡されていない、
+  0037 の `M4-` の行・0041 の `M4-EVAL-PROC:` の行・0053 の `R63-` の行（`fixed_eval.r63_lines_match`）が一字一句一致しない、
+  **評価側の窓・一覧・手順の定数（`R63_EVAL_FROM`・`R63_EVAL_TO`・`R63_EXPECTED_EVAL`・`R63_EVAL_PROC`）に `None`（0053 の仮の文）がある**、
+  `R63_EVAL_PROC` が 0041 の `M4-EVAL-PROC` の値と違う、引数の名前が `fixed_eval.assert_r63_eval` に当たる（`R63_EXPECTED_EVAL` と並びまで一致しない、1 本でない、
+  self の `meal` でない、窓の外、窓の初日が学習の締め以前、M4 の学習側・評価側・R63 の足す録音の名前）、印 `docs/log/r63-final-63.txt` がある（リンクを含む）、
+  依存を import できない、`analysis/models/m4-t4mm-4.npz` の sha256 が `R63-MODEL` と違う、`R63-CONFIG` が `m4_infer.parse_config` で t4mm・hyst の CNN に読めない、
+  フォルダが `root` 直下に無い・ディレクトリでない・シンボリックリンク、実体（`realpath`）が学習側（`M4-TRAIN` の名前、`data/raw/studio` と `R63-TRAIN-EXTRA`）・
+  M4 の評価側と重なる。
+- **印**: 固定のパス `docs/log/r63-final-63.txt` を `O_EXCL` で排他作成し、書き込み・fsync・close（親のディレクトリも fsync）の後に評価側を開く。中身は開始時刻・
+  HEAD のコミット・決定（0037 0041 0053）・コマンド・名前だけ（数字は書かない）。止まっても消さない。
+- **印の後・数字の前に止まる条件**: `m4_final_eval.py` と同じ（`events.csv`・`detect.csv`・`feat.csv` の形と時刻、`o start`、終わりの 1.5 秒、`PostStepper` と
+  `post_mask`、主分類の合計）。`meta.json` の照合は `candidate` が `r63`、`m4_config` が `R63-CONFIG`、`model.sha256` が `R63-MODEL` の値（ほかは M4 と同じ。
+  `unoq_detector.header.code_sha256` は手元の `DEPLOY_FILES` の値）。
+- **出すもの**: セッションの表、セッションの検出率・誤検出率・混同行列・評価に使ったセッション（1 本）、合格線（0.85 / 1.0 回/分）との比較（満たす / 満たさない）と、
+  同じ箇所に「評価側は 1 本で、docs/evaluation.md の 3 セッション以上を満たしていない。数字の幅が広い」、参考値（常時陽性・陽性窓の割合）、装置と PC の一致
+  （閾値と不応期は `m4_infer.parse_config(R63-CONFIG)`）、切り分け（0041 の 5）、M4（0041 の結果・0042）と並べる表、注記。出さないものは `m4_final_eval.py` と同じ。
+- テスト（`test_r63_final_eval.py`）は合成のリポジトリ（0037・0041・0053 の文、重みの代わりのファイル、`DEPLOY_FILES`）と合成の 1 本を一時フォルダに作り、
+  評価側の定数に埋めた後の値を差し込む。未定の間に開かないこと、印の排他、1 本の完全一致、照合の失敗で数字が出ないこと、報告の文言、窓を埋めた後の
+  `r63_train.py` のガード、候補の装置のセッション（`candidate` = `r63`）が `data/raw` にあるときの `split.py`・`list_train`・`scan_root`・`m4_final_eval.py` の扱いを確かめる。
+
 ## M2 の scorer と閾値（`m2_norm_header.py`・`m2_scorer.py`・`m2_threshold.py`・`ei_testing_result.py`）
 
 Issue #22。Edge Impulse から書き出した C++ ライブラリ（`firmware/detector/src/`。zip の中身をそのまま置き、編集しない）を PC 上で動かし、
