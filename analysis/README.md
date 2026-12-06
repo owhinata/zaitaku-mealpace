@@ -554,6 +554,64 @@ python analysis/m4_final_eval.py data/raw     # 引数は root だけ
   （`open`・`io.open` を見張る）、診断に値・行の中身が出ないこと、装置と PC の一致（9 桁の有効数字の `prob` から）を確かめる。`data/` は使わない。
   実物から読むのは docs/decisions の 0027・0036・0037・0038・0041 の本文だけ。
 
+## R63 の学習（`r63_train.py`・`m4_arch.py`・`studio.py`。#63）
+
+決定は `docs/decisions/0053-r63-t4mm-candidate-and-new-eval.md`。M4 の学習側 26 本（0037 の `M4-TRAIN`）に AudioStudio の録音 6 本（0053 の `R63-TRAIN-EXTRA`）を
+足し、CNN の構造 `t4mm`（`m4_arch.py`）で候補 `m4-t4mm-4` を作り直す入口。M4 の数字（0041・0042）と `m4_compare.py`・`m4_final_eval.py` の挙動は変えない。
+ここで出る数字は M4 の結果ではなく、学習側の交差検証は楽観側の参考で合否に使わない（0053 の 9）。
+
+```
+python -B analysis/r63_train.py data/raw --arch t4mm \
+    --extra 20261128-135739 --extra 20261128-205045 --extra 20261129-202857 \
+    --extra 20261130-134451 --extra 20261128-163923 --extra 20261128-164543 \
+    --studio-pos=-0.25:0.75 --final-model <リポジトリの外の出力先>.npz
+```
+
+- 引数: `--arch`（`base`・`mm`・`t4mm`・`tcmm`。既定 `base`）、`--extra NAME`（繰り返す）、`--extra-weight`（既定 1）、`--studio-pos A:B`、`--cv`、`--final-model`、
+  `--test NAME[@A:B]`、`--models M.npz ...`（学習なしで `--test` を数える）、`--allow-dirty`。特徴量の組は `mfe40` に固定（`--set` は無い）。
+- 録音の置き場: `data/raw/studio/<名前>/` に 16 kHz・mono・16 bit の `<名前>.wav` と `<名前>.marks.csv`（0053 の 2。`data/raw/` は `.gitignore` 済み）。
+  `split.SKIP_DIRS` に `studio` を足したので、`split.py`・`m4_compare.list_train`・`evaluate_detector.scan_root` はこの置き場を読まずに飛ばす
+  （`scan_root` も `SKIP_DIRS` を飛ばすようにした。`trial-throat` も同じ扱いになる）。録音を読むのは `r63_train.py` の `--extra`・`--test` だけ。
+- ラベル（`studio.py`）: 飲み込み = F の付かない I ＋ S（`studio.review`）。`--studio-pos=-0.25:0.75` で陽性の窓は中心が `[t − 0.25, t + 0.75]` の窓、
+  `train_eval.window_labels` が陽性にしてこの範囲に入らない窓は使わない（0053 の 4）。M4 のセッションのラベルは変えない。
+- **データを読む前に止まる条件**: 0037 の `M4-` の行・0038 の `M4-CONFIG`・`M4-MODEL` の行・0053 の `R63-` の行（`fixed_eval.r63_lines_match`）が定数と一字一句
+  一致しない、追跡しているファイルに未コミットの変更がある（`--allow-dirty` を除く。付けたときは報告に書く）、学習側の一覧が `M4_EXPECTED_TRAIN` と違う、
+  `--extra` が `R63_TRAIN_EXTRA` と名前と並びまで一致しない・締め（`R63_TRAIN_CUTOFF` 2026-11-30）より後・評価側（`M4_EXPECTED_EVAL`・`R63_EXPECTED_EVAL`。
+  `R63_EVAL_FROM` が入った後はその日以降）の名前がある（`fixed_eval.assert_r63_train`）、`data/raw/studio` と各録音がシンボリックリンクでない実ディレクトリでない・
+  録音の中に通常のファイルでないものがある・実体（`realpath`）が重なる（`studio_dirs`。`lstat` と一覧だけで、中身は開かない）。抜け道の引数は無い。
+- 評価側の窓・一覧・手順（`R63-EVAL-WINDOW`・`R63-EVAL`・`R63-EVAL-PROC`）がまだ仮の文の間は、`fixed_eval` の対応する定数が `None` で、照合は仮の文と比べる
+  （0037 の未定の間と同じ）。学習の入口は評価側の名前を開かない。
+- `--final-model` の構成が `R63-CONFIG` のときは、報告の最後に保存したファイルの sha256 が `R63-MODEL` と同じかどうか（`same` / `different`）を 1 行出す。
+- 出すもの: 集計値（窓の数・陽性と使わない窓の数・検出率・誤検出率・中央値）、時間と最大メモリ（`--cv`）。波形・特徴量・窓ごとの確率は出さず、書くのは `--final-model` の重みだけ。
+- 依存は `.venv`（torch。`requirements-cnn.txt`）。
+
+### 取り込みの記録（xiao-esp32s3 から）
+
+元: 作者の別リポジトリ xiao-esp32s3 の `model/analysis/`（コミット `770a5ea`。構造 `t4mm` は `75585b3`、候補 `m4-t4mm-4` の学習は `43ac6a6`）。xiao の `model/` は
+このリポジトリの `c5628c9` のコピーから始まっているので、下は `diff` で見た実物の差分から書いた（xiao の `ORIGIN.md` からではない）。
+
+| このリポジトリ | 元 | 取り込み方 |
+|---|---|---|
+| `m4_arch.py` | `m4_arch.py` | そのまま（docstring の 1 行目の入口の名前だけ `r63_train.py` に） |
+| `test_m4_arch.py` | `test_m4_arch.py` | `m4_shift` を使う `test_torch_prob_of_arch` を削った。ほかはそのまま |
+| `studio.py` | `studio.py` | 置き場を `data/raw/studio/` に（docstring）。`features_v2.cnn_signal` は `mfe40` だけを通し、`mfe_one(seg)` を呼ぶ（値は同じ） |
+| `test_studio.py` | `test_studio.py` | 前段の組（`mfe40ms`）のテストを、`mfe40` の範囲とほかの組で止まることのテストに置き換えた |
+| `r63_train.py` | `m4_variant.py` | 下の「r63_train.py に残したもの・削ったもの」 |
+| `test_r63_train.py` | `test_m4_variant.py` | 残した経路のテストを移し、`--extra` のガード・重みのファイル・`list_train`/`scan_root` の飛ばしのテストを足した |
+| `compare.py` | `compare.py` | `cnn_fit(make_net=)`・`cnn_score(forward=)`（xiao と同じ。既定は今の挙動）。`_extract_fn` の `CNN_INPUT_SETS` の分岐は取り込まない |
+| `m4_compare.py` | `m4_compare.py` | `final_model` の本体を `train_final(root, out, config, …)` に切り出した（xiao と同じ。読み戻しの文言も同じ）。`load_all(cnn_set=)` は取り込まない |
+| `features_v2.py` | `features_v2.py` | `extract_mfe` から `mfe_windows` を切り出した（`mfe40` だけ。値は同じ）。`cnn_signal` は `mfe40` だけを通す。`CNN_SETS`・`CNN_INPUT_SETS`・`mains_spike` の import・`mfe_one(feature_set)` は取り込まない |
+| `models/m4-t4mm-4.npz` | `models/m4-t4mm-4.npz` | そのままコピー（sha256 が 0053 の `R63-MODEL` と同じ、`config` が `R63-CONFIG` と同じことを `test_r63_train` で確かめる） |
+
+r63_train.py に残したもの（学習の本体は xiao のまま）: `check_inputs`（0053 の照合を足した）、`_loader`・`cached_loader`、`weighted_fit`、`recording_metrics`、
+`_pos_note`・`_arch_lines`・`_fit_score`、`cv`（`fold_models` を削った）、`final`（`shift` を削った。R63-MODEL の行を足した）、`train_final_arch`、`score_models`、`main`。
+`variant_config` は `fixed_eval.M4_CONFIG`（`set=mfe40`）を返すだけにした。
+削ったもの: `--set` とメル下限の変種（`mfe40f200`・`mfe40f500`、`VARIANT_SETS`）、`--hum`（`edit_hum`・`quiet_sessions`・`hum`）、`--front`・`--front-param`
+（`front_check`・`sync_touches`・`touch_metrics`・`swallow_probs`・`damage_sessions` など）、`--shift`・`--grid`・`--grid-train`・`--grid-cv`（`m4_shift`）。
+`--extra`・`--test` は xiao ではパス（`DIR[@A:B]`）、ここでは `data/raw/studio` の直下の名前（`--test` は `NAME[@A:B]`）。録音のセッション名（`studio:<名前>`）は同じ。
+取り込まなかったファイル: `m4_variant.py`・`m4_shift.py`・`mains_spike.py` とそのテスト、`mel40_htk_200_4000.npy`・`mel40_htk_500_4000.npy`、
+`features_np.py`・`m4_infer.py`・`make_features_np_consts.py` の set の分岐（装置と共有のコード。t4mm の装置側の対応は plan #63 のステップ 5）、ほかの重み。
+
 ## M2 の scorer と閾値（`m2_norm_header.py`・`m2_scorer.py`・`m2_threshold.py`・`ei_testing_result.py`）
 
 Issue #22。Edge Impulse から書き出した C++ ライブラリ（`firmware/detector/src/`。zip の中身をそのまま置き、編集しない）を PC 上で動かし、
@@ -671,6 +729,9 @@ librosa・matplotlib・torch を使い、
 #45 のテスト（`test_m4_compare.py`、`test_postprocess.py`・`test_visualize.py`・`test_fixed_eval.py` に足した分）は、合成の `data/raw`（`meta.json` と空のファイル）と
 合成の SessionData で、CNN の学習を偽の関数に差し替えて回す（`compare.cnn_fit` の `sample_weight` と `weighted_loss` だけは本物の torch）。図の頁分けは
 合成の咽喉マイクのセッション（320 秒の `meal` を含む）で確かめる。
+#63 のテスト（`test_r63_train.py`・`test_m4_arch.py`・`test_studio.py`、`test_fixed_eval.py` に足した F7・F8）は、`test_m4_compare.py` の合成の `data/raw` と
+偽の学習、一時フォルダの合成の録音（16 kHz の WAV と印）で回す。`test_m4_arch.py` の構造の確かめ（numpy と PyTorch の順伝播の一致、決定性）だけは本物の torch を使う。
+実物から読むのは 0037・0038・0053 の本文と `analysis/models/m4-t4mm-4.npz`（sha256 と `config`）だけ。
 `compare.py` のテストの名前が `test_compare.py` でないのは、`test_ei_upload.py` より前に並ぶテストのモジュールがあると、unittest が
 モジュールの終わりに登録済みの片付けを全部実行し、`test_ei_upload.py` が import の時点で作った一時フォルダが先に消えるため。
 図は一時フォルダに書く（`visualize.LOG_ROOT` を差し替える）。`test_final_eval.py` は印・図・合成の 0034 を一時フォルダに置き

@@ -15,6 +15,9 @@ M4 の検査を呼ぶのは #45（assert_m4_train）と #49（assert_m4_eval・M
 
 M4 の構成（#45、docs/decisions/0038）の機械が読む行の定数 M4_CONFIG・M4_MODEL と
 照合の関数も置く（ステップ 1 では None。値は 0038 と同じコミットで入れる）。
+
+R63（#63、docs/decisions/0053）の機械が読む行の定数 R63_*、照合の関数と学習側の
+検査（assert_r63_train）も置く。M4 の定数・検査は変えない。
 """
 
 from __future__ import annotations
@@ -271,3 +274,127 @@ def m4_marker_note() -> str | None:
     """M4 の印があれば、報告の冒頭に出す 1 行（出すのは #45 の入口）。"""
     p = REPO_ROOT / M4_MARKER
     return M4_MARKER_NOTE if p.exists() or p.is_symlink() else None
+
+
+# --- R63（#63、docs/decisions/0053）。0053 の R63- の行と一字一句同じ ---
+# M4 の定数・検査は変えない。R63 の学習側 = M4-TRAIN（M4_EXPECTED_TRAIN）＋
+# AudioStudio の録音 R63_TRAIN_EXTRA（data/raw/studio/<名前>/）。
+R63_DECISION = "docs/decisions/0053-r63-t4mm-candidate-and-new-eval.md"
+R63_TRAIN_BASE = "M4-TRAIN"  # 0053 の R63-TRAIN-BASE（0037 の M4-TRAIN をそのまま参照）
+# 足す 6 本。並びは xiao-esp32s3 の -4 の学習の --extra の順（0053 の追記 2026-12-06）
+R63_TRAIN_EXTRA: tuple = (
+    "20261128-135739",
+    "20261128-205045",
+    "20261129-202857",
+    "20261130-134451",
+    "20261128-163923",
+    "20261128-164543",
+)
+R63_TRAIN_CUTOFF = "20261130"  # 6 本の最後の日（この日の終わりまで）
+R63_STUDIO_DIR = "studio"  # data/raw の直下の AudioStudio の録音の置き場（0053 の 2）
+R63_CONFIG = (
+    "set=mfe40 classifier=cnn seeds=0,1,2 hard_negative=none post=hyst"
+    " threshold=- enter=0.85 exit=0.65 cap_s=none refractory_s=0.5 arch=t4mm"
+)
+R63_MODEL = (
+    "path=analysis/models/m4-t4mm-4.npz"
+    " sha256=f4483423636ddeef00159e97245208e9ed6c454b41e27805171cce375a9d0a35"
+)
+# 評価側（0053 の 6）。plan のステップ 7・8 で入れる。None の間は 0053 の仮の文
+R63_EVAL_FROM: str | None = None
+R63_EVAL_TO: str | None = None
+R63_EXPECTED_EVAL: tuple | None = None
+R63_EVAL_PROC: str | None = None
+R63_MARKER = "docs/log/r63-final-63.txt"  # 固定のパス。作るのは採点の入口（ステップ 9）
+R63_EVAL_WINDOW_PENDING = "（ステップ 7 で追記）"
+R63_EVAL_PENDING = "（評価用の記録の採否の後に追記）"
+R63_EVAL_PROC_PENDING = "（ステップ 7 で追記）"
+
+
+def r63_expected_lines() -> list:
+    """0053 にあるべき R63- の行（この順）。"""
+    if R63_EVAL_FROM is not None and R63_EVAL_TO is not None:
+        window = f"from={_dash(R63_EVAL_FROM)} to={_dash(R63_EVAL_TO)}"
+    else:
+        window = R63_EVAL_WINDOW_PENDING
+    ev = R63_EVAL_PENDING
+    if R63_EXPECTED_EVAL is not None:
+        ev = " ".join(R63_EXPECTED_EVAL)
+    proc = R63_EVAL_PROC if R63_EVAL_PROC is not None else R63_EVAL_PROC_PENDING
+    return [
+        f"R63-TRAIN-BASE: {R63_TRAIN_BASE}",
+        f"R63-TRAIN-EXTRA: {' '.join(R63_TRAIN_EXTRA)}",
+        f"R63-TRAIN-CUTOFF: {_dash(R63_TRAIN_CUTOFF)}",
+        f"R63-CONFIG: {R63_CONFIG}",
+        f"R63-MODEL: {R63_MODEL}",
+        f"R63-EVAL-WINDOW: {window}",
+        f"R63-EVAL: {ev}",
+        f"R63-EVAL-PROC: {proc}",
+    ]
+
+
+def r63_lines_match(decision_text: str) -> bool:
+    """0053 の本文の R63- で始まる行が、定数と一字一句一致するか
+    （m4_lines_match と同じ読み方）。"""
+    got = [
+        s.strip()
+        for s in decision_text.splitlines()
+        if s.strip().startswith("R63-")
+    ]
+    return got == r63_expected_lines()
+
+
+def r63_file_matches() -> bool:
+    """リポジトリの 0053 が無ければ偽。あれば r63_lines_match。"""
+    p = REPO_ROOT / R63_DECISION
+    if not p.is_file():
+        return False
+    return r63_lines_match(p.read_text(encoding="utf-8"))
+
+
+def r63_model_path() -> Path:
+    """R63_MODEL の path=（リポジトリの根からの相対）の実際のパス。"""
+    return REPO_ROOT / R63_MODEL.split(" ")[0][len("path=") :]
+
+
+def r63_model_sha256() -> str:
+    return R63_MODEL.split(" ")[1][len("sha256=") :]
+
+
+def assert_r63_train(train_names: Sequence[str], extra_names: Sequence[str]) -> None:
+    """R63 の学習側の一覧の検査（0053 の 1・6）。名前だけを見る。
+
+    train_names は M4 の学習側（m4_compare.list_train。assert_m4_train を通った
+    もの）、extra_names は足す AudioStudio の録音の名前（与えた順）。次のどれかで
+    止まる: (i) extra_names が R63_TRAIN_EXTRA と並びまで一致しない、(ii) 日付が
+    R63_TRAIN_CUTOFF より後の名前がある、(iii) M4_EXPECTED_EVAL・R63_EXPECTED_EVAL の
+    名前がある、(iv) R63_EVAL_FROM が入っていて、その日以降の名前がある。
+    評価側の窓と一覧が未定（None）の間は (iii) の R63 の分と (iv) を当てない
+    （0037 の未定の間と同じ。足す名前は R63_TRAIN_EXTRA に限るので、締めより後は入らない）。"""
+    extra = list(extra_names)
+    if tuple(extra) != R63_TRAIN_EXTRA:
+        raise SystemExit(
+            f"--extra が {R63_DECISION} の R63-TRAIN-EXTRA と一致しません（名前と並び）。\n"
+            "与えた: " + (" ".join(extra) or "（なし）") + "\n"
+            "R63-TRAIN-EXTRA: " + " ".join(R63_TRAIN_EXTRA)
+        )
+    names = list(train_names) + extra
+    late = [n for n in names if _day(n) > R63_TRAIN_CUTOFF]
+    if late:
+        raise SystemExit(
+            f"{R63_DECISION} の学習の締め（{_dash(R63_TRAIN_CUTOFF)}）より後の名前が"
+            f"学習側にあります: {', '.join(late)}"
+        )
+    ev = set(M4_EXPECTED_EVAL or ()) | set(R63_EXPECTED_EVAL or ())
+    hit = [n for n in names if n in ev]
+    if hit:
+        raise SystemExit(
+            f"評価側（M4-EVAL / R63-EVAL）の名前が R63 の学習側に入っています: {', '.join(hit)}"
+        )
+    if R63_EVAL_FROM is not None:
+        inside = [n for n in names if _day(n) >= R63_EVAL_FROM]
+        if inside:
+            raise SystemExit(
+                f"{R63_DECISION} の評価側の窓（{_dash(R63_EVAL_FROM)} から）の名前が"
+                f"学習側にあります: {', '.join(inside)}"
+            )

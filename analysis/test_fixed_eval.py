@@ -7,6 +7,7 @@ M4_EXPECTED_TRAIN・M4_EXPECTED_EVAL は mock.patch.object で差し替える。
 M4_EXPECTED_TRAIN は 2026-10-28 に、M4_EXPECTED_EVAL は 2026-11-01 に名前が入ったので、
 合成の名前の検査は None に差し替えて動かし、実物の照合（test_real_0037_matches）だけ
 実物の値で動かす。
+R63（#63、0053）の行の照合と assert_r63_train も確かめる（F7・F8。0053 も読む）。
 """
 
 from __future__ import annotations
@@ -380,6 +381,190 @@ class F5M3CheckUnchanged(unittest.TestCase):
                 p.write_text("x\n", encoding="utf-8")
                 self.assertIn(fixed_eval.M4_MARKER, fixed_eval.m4_marker_note())
                 self.assertIsNone(fixed_eval.marker_note())  # M3 の印とは別
+
+
+SYNTH_0053 = """# 0053 合成
+
+- `R63-TRAIN-EXTRA` の説明の行（- で始まるので照合に入らない）
+
+```
+R63-TRAIN-BASE: M4-TRAIN
+R63-TRAIN-EXTRA: {extra}
+R63-TRAIN-CUTOFF: 2026-11-30
+```
+
+```
+R63-CONFIG: {config}
+R63-MODEL: {model}
+```
+
+```
+R63-EVAL-WINDOW: {window}
+R63-EVAL: {ev}
+R63-EVAL-PROC: {proc}
+```
+"""
+
+
+def synth_0053(**kw) -> str:
+    v = {
+        "extra": " ".join(fixed_eval.R63_TRAIN_EXTRA),
+        "config": fixed_eval.R63_CONFIG,
+        "model": fixed_eval.R63_MODEL,
+        "window": fixed_eval.R63_EVAL_WINDOW_PENDING,
+        "ev": fixed_eval.R63_EVAL_PENDING,
+        "proc": fixed_eval.R63_EVAL_PROC_PENDING,
+    }
+    v.update(kw)
+    return SYNTH_0053.format(**v)
+
+
+class F7R63Lines(unittest.TestCase):
+    """0053 の R63- の行と R63_* の定数（#63）。M4 の照合とは混ざらない。"""
+
+    def test_real_0053_matches(self):
+        self.assertTrue(fixed_eval.r63_file_matches())
+        self.assertEqual(
+            _decision_lines(fixed_eval.R63_DECISION, "R63-"),
+            fixed_eval.r63_expected_lines(),
+        )
+        # 評価側の 3 つはまだ仮の文（ステップ 7・8 で入れる）
+        self.assertIsNone(fixed_eval.R63_EVAL_FROM)
+        self.assertIsNone(fixed_eval.R63_EVAL_TO)
+        self.assertIsNone(fixed_eval.R63_EXPECTED_EVAL)
+        self.assertIsNone(fixed_eval.R63_EVAL_PROC)
+
+    def test_constants(self):
+        self.assertEqual(len(fixed_eval.R63_TRAIN_EXTRA), 6)
+        self.assertEqual(len(set(fixed_eval.R63_TRAIN_EXTRA)), 6)
+        self.assertTrue(
+            all(
+                n[:8] <= fixed_eval.R63_TRAIN_CUTOFF
+                for n in fixed_eval.R63_TRAIN_EXTRA
+            )
+        )
+        # R63-CONFIG は M4-CONFIG に arch=t4mm を足したもの
+        self.assertEqual(
+            fixed_eval.R63_CONFIG, fixed_eval.M4_CONFIG + " arch=t4mm"
+        )
+        self.assertEqual(
+            fixed_eval.r63_model_path(),
+            fixed_eval.REPO_ROOT / "analysis/models/m4-t4mm-4.npz",
+        )
+        self.assertEqual(len(fixed_eval.r63_model_sha256()), 64)
+        self.assertEqual(fixed_eval.R63_MARKER, "docs/log/r63-final-63.txt")
+
+    def test_synthetic_match_and_one_char_off(self):
+        self.assertTrue(fixed_eval.r63_lines_match(synth_0053()))
+        for kw in (
+            {"extra": " ".join(sorted(fixed_eval.R63_TRAIN_EXTRA))},  # 並びが違う
+            {"config": fixed_eval.R63_CONFIG.replace("enter=0.85", "enter=0.95")},
+            {"model": fixed_eval.R63_MODEL[:-1] + "0"},
+            {"window": "from=2026-12-08 to=2026-12-10"},
+        ):
+            with self.subTest(kw):
+                self.assertFalse(fixed_eval.r63_lines_match(synth_0053(**kw)))
+        self.assertFalse(
+            fixed_eval.r63_lines_match(synth_0053() + "R63-EVAL: x\n")
+        )
+
+    def test_eval_lines_filled(self):
+        text = synth_0053(
+            window="from=2026-12-08 to=2026-12-10",
+            ev="20261208-190000_self_meal",
+            proc="range=o-start",
+        )
+        self.assertFalse(fixed_eval.r63_lines_match(text))
+        with (
+            mock.patch.object(fixed_eval, "R63_EVAL_FROM", "20261208"),
+            mock.patch.object(fixed_eval, "R63_EVAL_TO", "20261210"),
+            mock.patch.object(
+                fixed_eval, "R63_EXPECTED_EVAL", ("20261208-190000_self_meal",)
+            ),
+            mock.patch.object(fixed_eval, "R63_EVAL_PROC", "range=o-start"),
+        ):
+            self.assertTrue(fixed_eval.r63_lines_match(text))
+            self.assertFalse(fixed_eval.r63_lines_match(synth_0053()))
+
+    def test_m4_and_r63_lines_do_not_mix(self):
+        # 0053 の R63- の行は 0037・0038 の照合に入らない（逆も）
+        both = SYNTH_0037 + synth_0053()
+        self.assertTrue(fixed_eval.r63_lines_match(both))
+        with (
+            mock.patch.object(fixed_eval, "M4_EXPECTED_TRAIN", None),
+            mock.patch.object(fixed_eval, "M4_EXPECTED_EVAL", None),
+        ):
+            self.assertTrue(fixed_eval.m4_lines_match(both))
+        self.assertEqual(
+            fixed_eval.m4_config_lines_match(synth_0053()),
+            fixed_eval.m4_config_lines_match(""),
+        )
+
+    def test_file_matches(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            with mock.patch.object(fixed_eval, "REPO_ROOT", root):
+                self.assertFalse(fixed_eval.r63_file_matches())
+                p = root / fixed_eval.R63_DECISION
+                p.parent.mkdir(parents=True)
+                p.write_text(synth_0053(), encoding="utf-8")
+                self.assertTrue(fixed_eval.r63_file_matches())
+                p.write_text(synth_0053(proc="x"), encoding="utf-8")
+                self.assertFalse(fixed_eval.r63_file_matches())
+
+
+class F8AssertR63Train(unittest.TestCase):
+    TRAIN = M3_21 + MEAL_TRAIN
+
+    def test_passes_with_the_extra_in_order(self):
+        fixed_eval.assert_r63_train(self.TRAIN, fixed_eval.R63_TRAIN_EXTRA)
+
+    def test_stops_on_other_extra(self):
+        x = list(fixed_eval.R63_TRAIN_EXTRA)
+        for bad in (
+            x[::-1],  # 並びが違う
+            x[:-1],  # 足りない
+            x + ["20261130-195042"],  # 締めより後に録った・R63 に入らない録音
+            x[:-1] + ["20261201-134448"],
+            [],
+        ):
+            with self.subTest(bad), self.assertRaises(SystemExit):
+                fixed_eval.assert_r63_train(self.TRAIN, bad)
+
+    def test_stops_after_cutoff_or_on_eval_names(self):
+        x = fixed_eval.R63_TRAIN_EXTRA
+        with self.assertRaises(SystemExit):
+            fixed_eval.assert_r63_train(
+                self.TRAIN + ("20261201-120000_self_meal",), x
+            )
+        with self.assertRaises(SystemExit):
+            fixed_eval.assert_r63_train(self.TRAIN + REAL_EVAL[:1], x)
+        with (
+            mock.patch.object(fixed_eval, "R63_TRAIN_CUTOFF", "20261231"),
+            mock.patch.object(
+                fixed_eval, "R63_EXPECTED_EVAL", ("20261208-190000_self_meal",)
+            ),
+        ):
+            with self.assertRaises(SystemExit) as cm:
+                fixed_eval.assert_r63_train(
+                    self.TRAIN + ("20261208-190000_self_meal",), x
+                )
+            self.assertIn("R63-EVAL", str(cm.exception))
+            with mock.patch.object(fixed_eval, "R63_EVAL_FROM", "20261208"):
+                with self.assertRaises(SystemExit):
+                    fixed_eval.assert_r63_train(
+                        self.TRAIN + ("20261209-190000_self_meal",), x
+                    )
+            # 窓が未定（None）の間は窓の検査を当てない（0037 の未定の間と同じ）
+            fixed_eval.assert_r63_train(
+                self.TRAIN + ("20261209-190000_self_meal",), x
+            )
+
+    def test_m4_constants_unchanged(self):
+        self.assertEqual(fixed_eval.M4_TRAIN_CUTOFF, "20261028")
+        self.assertEqual(len(fixed_eval.M4_EXPECTED_TRAIN), 26)
+        self.assertEqual(len(fixed_eval.M4_EXPECTED_EVAL), 4)
+        self.assertTrue(fixed_eval.m4_config_file_matches())
 
 
 if __name__ == "__main__":

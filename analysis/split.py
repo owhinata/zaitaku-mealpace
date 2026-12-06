@@ -55,7 +55,9 @@ THROAT_FORBIDDEN_FILES = (
     "audio_chunks.csv",
     *DETECTOR_FILES,
 )
-SKIP_DIRS = ("trial-throat",)  # 試用の置き場（#37）。読まずに飛ばす
+# 読まずに飛ばす置き場: 試用（#37）と AudioStudio の録音（#63、docs/decisions/0053。
+# 読むのは r63_train.py の --extra / --test だけ）
+SKIP_DIRS = ("trial-throat", "studio")
 
 
 def _meta(session: Path) -> dict:

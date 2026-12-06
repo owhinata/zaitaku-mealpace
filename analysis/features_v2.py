@@ -305,12 +305,29 @@ def extract_mfe(session_dir: Path) -> tuple:
     x, sample_t, t_start, start_idx, valid, _, t1 = features._throat_windows(
         Path(session_dir)
     )
-    lo, hi = _session_bounds(x, sample_t, start_idx, t1)
-    M = np.zeros((len(t_start), 98, N_MEL_CNN), dtype=np.float32)
+    M = mfe_windows(x, sample_t, start_idx, t1)
+    return t_start, M, valid
+
+
+def mfe_windows(x, sample_t, start_idx, t1_s) -> np.ndarray:
+    """メモリ上の 16 kHz の信号 x（features._throat_windows のもの）の窓 start_idx の
+    CNN の入力 M (n, 98, 40) float32。extract_mfe と同じ範囲・同じ値（#63 で
+    xiao-esp32s3 の切り出しを取り込んだ。mfe40 だけ。docs/decisions/0053）。"""
+    lo, hi = _session_bounds(x, sample_t, start_idx, t1_s)
+    M = np.zeros((len(start_idx), 98, N_MEL_CNN), dtype=np.float32)
     for k, i in enumerate(start_idx):
         a, b = segment_bounds(i, 1.0, lo, hi)
         M[k] = mfe_one(x[a:b])
-    return t_start, M, valid
+    return M
+
+
+def cnn_signal(x, feature_set: str):
+    """CNN の入力の前の信号。mfe40 だけを受け、x をそのまま返す。xiao-esp32s3 の
+    前段（mains_spike）の組とメル下限の変種は取り込んでいない（docs/decisions/0053）
+    ので、ほかの組は ValueError で止まる。"""
+    if feature_set != CNN_SET:
+        raise ValueError(f"CNN の特徴量の組は {CNN_SET} だけです: {feature_set!r}")
+    return x
 
 
 # --- 小さな CNN の numpy の順伝播（docs/decisions/0033。学習は compare.py） ---

@@ -315,6 +315,8 @@ def scan_root(root: Path) -> list:
             raise SystemExit(
                 f"セッションのフォルダがシンボリックリンクです: {p.name}"
             )
+        if p.name in split.SKIP_DIRS:
+            continue  # 試用・AudioStudio の録音の置き場は読まない（split.py と同じ）
         m = split.NAME_RE.fullmatch(p.name)
         if m is None:
             raise SystemExit(

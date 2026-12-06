@@ -234,6 +234,16 @@ R63-EVAL-PROC: （ステップ 7 で追記）
 `analysis/README.md`、`docs/status.md`、`docs/log/`。CLAUDE.md・AGENTS.md・codex-review の SKILL.md は人（8）。
 取り込んだファイル、元のリポジトリとコミット、削った分岐は、移植のときにこの節への追記と `analysis/README.md` に書く。
 
+取り込みの記録（plan のステップ 3）: 元は xiao-esp32s3 の `model/analysis/`（`770a5ea`。`t4mm` は `75585b3`、-4 の学習は `43ac6a6`）。差分は実物の `diff` から見た。
+- 新規: `analysis/m4_arch.py`・`test_m4_arch.py`（そのまま。`m4_shift` を使うテスト 1 つを削った）、`analysis/studio.py`・`test_studio.py`（置き場を `data/raw/studio/`、
+  `mfe40` だけ）、`analysis/r63_train.py`・`test_r63_train.py`（`m4_variant.py`・`test_m4_variant.py` から `--arch`・`--extra`・`--extra-weight`・`--studio-pos`・`--cv`・
+  `--final-model`・`--test`・`--models`・`--allow-dirty` の経路だけ。`--set` は `mfe40` に固定）、`analysis/models/m4-t4mm-4.npz`（xiao のファイルのコピー）。
+- 変更: `compare.py`（`cnn_fit(make_net=)`・`cnn_score(forward=)`）、`m4_compare.py`（`train_final` の切り出し）、`features_v2.py`（`mfe_windows` の切り出し、`mfe40` だけを通す
+  `cnn_signal`）、`fixed_eval.py`（`R63_*` の定数、`r63_lines_match`・`assert_r63_train`）、`split.py`（`SKIP_DIRS` に `studio`）、`evaluate_detector.py`（`scan_root` が
+  `SKIP_DIRS` を飛ばす）。
+- 削った分岐: メル下限の変種（`mfe40f200`・`mfe40f500`）、`mains_spike` の前段（`mfe40ms`）、`m4_shift` の窓ずらし、`--hum`・`--front`・`--grid*`。渡されたら止まる。
+- 学習の本体（データの並べ方、`cnn_fit` の呼び方、保存）は xiao のコードから変えていない。一覧は `analysis/README.md`「R63 の学習」。
+
 ## 追記（2026-12-06）: -4 の学習の報告と、人の指示による書き換え
 
 - xiao 側に残っていた -4 の学習の報告（最終モデルの報告。集計値だけ）で、学習の条件が分かった: コードは xiao-esp32s3 の `75585b3`、
