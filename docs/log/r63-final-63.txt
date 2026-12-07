@@ -1,0 +1,6 @@
+# #63 R63 の候補の新しい評価側の採点の印（docs/decisions/0053 の 6.3）。この印があれば analysis/r63_final_eval.py は止まる
+started: 2026-12-07T20:17:34+09:00
+commit: c8affee92f58ef69d6c74c1f13b1b0f7613f0e05
+decisions: 0037 0041 0053 0055
+command: python analysis/r63_final_eval.py data/raw 20261207-191734_self_meal
+sessions: 20261207-191734_self_meal
