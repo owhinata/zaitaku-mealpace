@@ -313,7 +313,7 @@ R63_EVAL_FROM: str | None = "20261207"
 R63_EVAL_FROM_TIME: str | None = "18:40"
 R63_EVAL_TZ = "+09:00"
 R63_EVAL_TO: str | None = "20261210"
-R63_EXPECTED_EVAL: tuple | None = None
+R63_EXPECTED_EVAL: tuple | None = ("20261207-191734_self_meal",)
 R63_EVAL_PROC: str | None = (
     "range=o-start windows=start>=o-start device-agree=poststepper,ledstepper"
     " breakdown=classify_run,cough_linked,fn_near3s,run_length feat=unused prob-breakdown=none"

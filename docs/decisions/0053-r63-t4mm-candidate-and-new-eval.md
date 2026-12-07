@@ -144,7 +144,7 @@ R63-POST: variant=h100m3 hop_ms=100 mean=causal mean_n=3 led_hold_ms=1900
 
 ```
 R63-EVAL-WINDOW: from=2026-12-07T18:40+09:00 to=2026-12-10
-R63-EVAL: （評価用の記録の採否の後に追記）
+R63-EVAL: 20261207-191734_self_meal
 R63-EVAL-PROC: range=o-start windows=start>=o-start device-agree=poststepper,ledstepper breakdown=classify_run,cough_linked,fn_near3s,run_length feat=unused prob-breakdown=none
 ```
 
@@ -284,6 +284,12 @@ R63-EVAL-PROC: range=o-start windows=start>=o-start device-agree=poststepper,led
 
 - 着けた `water` 30 分（`20261207-174641_self_water`、`record.py --candidate r63 --feat --no-rpc`、ホップ 100 ms）が 0055 の 7.4 の線を満たしたので、期間の行と定数（`R63_EVAL_FROM`・`R63_EVAL_FROM_TIME`）を埋めた。
 - 評価側は、18:40（+09:00）以降に始めて採用になった最初の `meal` 1 本。この行を入れたコミットの時刻が `from` より前であることは、コミットの直後に git で確かめて docs/log/2026-12-07.md に書く。
+
+## 追記（2026-12-07、評価側）: 評価側のセッションは `20261207-191734_self_meal`（人の採否）
+
+- 期間の中で 18:40 以降に始めた最初の `meal`（19:17:34 開始、1300.7 秒、窓 12,997、`s` 46 個）。`tools/unoq_session_check.py --candidate r63` の 1〜8・10 はどれも該当しない。人が採用した（12/7）。
+- 人のメモ（採否の時点。採点には使わない）: 嚥下を 1 回マーカーし損ねた（`o lost`、864 秒付近）。`s` の押し間違いはそれほど無いが、1〜2 秒ずれた箇所がそれなりにある。
+- この後は候補の `meal` を録らない。採点は、ステップ B（採点の入口。合成データだけで作る）の後に 1 回だけ。
 
 ## 結果（未実施）
 

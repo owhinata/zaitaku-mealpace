@@ -440,7 +440,8 @@ class F7R63Lines(unittest.TestCase):
             "R63-EVAL-WINDOW: from=2026-12-07T18:40+09:00 to=2026-12-10",
             _decision_lines(fixed_eval.R63_DECISION, "R63-EVAL-WINDOW"),
         )
-        self.assertIsNone(fixed_eval.R63_EXPECTED_EVAL)
+        # 評価側は 12/7 の採否で決まった（1 本）
+        self.assertEqual(fixed_eval.R63_EXPECTED_EVAL, ("20261207-191734_self_meal",))
         self.assertEqual(
             fixed_eval.R63_EVAL_PROC,
             "range=o-start windows=start>=o-start device-agree=poststepper,ledstepper"

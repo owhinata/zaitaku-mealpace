@@ -614,13 +614,13 @@ class R7ConstantsTest(unittest.TestCase):
     def test_real_constants_are_pending(self):
         # 採点の手順は埋めた（ステップ 7）。期間は 0055 の 6 で仮の文に戻した（日と時刻は
         # 着けた water の後にメインが埋める）。評価側の名前は採否の後（ステップ 8）
-        self.assertEqual(
-            fixed_eval.r63_eval_pending(),
-            ["R63_EXPECTED_EVAL"],
-        )
-        with self.assertRaises(SystemExit) as cm:
-            fixed_eval.assert_r63_eval([NAME])
-        self.assertIn("未定", str(cm.exception))
+        # 12/7 の採否で評価側も決まり、未定の定数は無い。未定の形は差し替えて見る
+        self.assertEqual(fixed_eval.r63_eval_pending(), [])
+        with mock.patch.object(fixed_eval, "R63_EXPECTED_EVAL", None):
+            self.assertEqual(fixed_eval.r63_eval_pending(), ["R63_EXPECTED_EVAL"])
+            with self.assertRaises(SystemExit) as cm:
+                fixed_eval.assert_r63_eval([NAME])
+            self.assertIn("未定", str(cm.exception))
 
     def test_filled_lines(self):
         with patched(filled()):
