@@ -142,9 +142,9 @@ R63-MODEL: path=analysis/models/m4-t4mm-4.npz sha256=f4483423636ddeef00159e97245
 - 印は `docs/log/r63-final-63.txt`（固定のパス）。
 
 ```
-R63-EVAL-WINDOW: （ステップ 7 で追記）
+R63-EVAL-WINDOW: from=2026-12-08 to=2026-12-10
 R63-EVAL: （評価用の記録の採否の後に追記）
-R63-EVAL-PROC: （ステップ 7 で追記）
+R63-EVAL-PROC: range=o-start windows=start>=o-start device-agree=poststepper,ledstepper breakdown=classify_run,cough_linked,fn_near3s,run_length feat=unused prob-breakdown=none
 ```
 
 ### 7. #63 の本文の扱い

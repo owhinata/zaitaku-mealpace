@@ -411,10 +411,10 @@ def synth_0053(**kw) -> str:
         "extra": " ".join(fixed_eval.R63_TRAIN_EXTRA),
         "config": fixed_eval.R63_CONFIG,
         "model": fixed_eval.R63_MODEL,
-        "window": fixed_eval.R63_EVAL_WINDOW_PENDING,
-        "ev": fixed_eval.R63_EVAL_PENDING,
-        "proc": fixed_eval.R63_EVAL_PROC_PENDING,
     }
+    # 評価側の 3 行は、定数のいまの状態（埋めた値か仮の文）に合わせる
+    for key, line in zip(("window", "ev", "proc"), fixed_eval.r63_expected_lines()[-3:]):
+        v[key] = line.split(": ", 1)[1]
     v.update(kw)
     return SYNTH_0053.format(**v)
 
@@ -428,11 +428,16 @@ class F7R63Lines(unittest.TestCase):
             _decision_lines(fixed_eval.R63_DECISION, "R63-"),
             fixed_eval.r63_expected_lines(),
         )
-        # 評価側の 3 つはまだ仮の文（ステップ 7・8 で入れる）
-        self.assertIsNone(fixed_eval.R63_EVAL_FROM)
-        self.assertIsNone(fixed_eval.R63_EVAL_TO)
+        # 期間と採点の手順はステップ 7 で入れた。評価側の名前はまだ仮の文（ステップ 8 で入れる）
+        self.assertEqual(fixed_eval.R63_EVAL_FROM, "20261208")
+        self.assertEqual(fixed_eval.R63_EVAL_TO, "20261210")
         self.assertIsNone(fixed_eval.R63_EXPECTED_EVAL)
-        self.assertIsNone(fixed_eval.R63_EVAL_PROC)
+        self.assertEqual(
+            fixed_eval.R63_EVAL_PROC,
+            "range=o-start windows=start>=o-start device-agree=poststepper,ledstepper"
+            " breakdown=classify_run,cough_linked,fn_near3s,run_length feat=unused"
+            " prob-breakdown=none",
+        )
 
     def test_constants(self):
         self.assertEqual(len(fixed_eval.R63_TRAIN_EXTRA), 6)
@@ -460,7 +465,7 @@ class F7R63Lines(unittest.TestCase):
             {"extra": " ".join(sorted(fixed_eval.R63_TRAIN_EXTRA))},  # 並びが違う
             {"config": fixed_eval.R63_CONFIG.replace("enter=0.85", "enter=0.95")},
             {"model": fixed_eval.R63_MODEL[:-1] + "0"},
-            {"window": "from=2026-12-08 to=2026-12-10"},
+            {"window": "from=2026-12-09 to=2026-12-10"},  # 初日が 1 日違う
         ):
             with self.subTest(kw):
                 self.assertFalse(fixed_eval.r63_lines_match(synth_0053(**kw)))
@@ -484,7 +489,11 @@ class F7R63Lines(unittest.TestCase):
             mock.patch.object(fixed_eval, "R63_EVAL_PROC", "range=o-start"),
         ):
             self.assertTrue(fixed_eval.r63_lines_match(text))
-            self.assertFalse(fixed_eval.r63_lines_match(synth_0053()))
+            self.assertFalse(
+                fixed_eval.r63_lines_match(
+                    synth_0053(window=fixed_eval.R63_EVAL_WINDOW_PENDING)
+                )
+            )
 
     def test_m4_and_r63_lines_do_not_mix(self):
         # 0053 の R63- の行は 0037・0038 の照合に入らない（逆も）
@@ -541,6 +550,7 @@ class F8AssertR63Train(unittest.TestCase):
             fixed_eval.assert_r63_train(self.TRAIN + REAL_EVAL[:1], x)
         with (
             mock.patch.object(fixed_eval, "R63_TRAIN_CUTOFF", "20261231"),
+            mock.patch.object(fixed_eval, "R63_EVAL_FROM", None),
             mock.patch.object(
                 fixed_eval, "R63_EXPECTED_EVAL", ("20261208-190000_self_meal",)
             ),

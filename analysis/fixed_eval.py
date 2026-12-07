@@ -302,10 +302,13 @@ R63_MODEL = (
     " sha256=f4483423636ddeef00159e97245208e9ed6c454b41e27805171cce375a9d0a35"
 )
 # 評価側（0053 の 6）。plan のステップ 7・8 で入れる。None の間は 0053 の仮の文
-R63_EVAL_FROM: str | None = None
-R63_EVAL_TO: str | None = None
+R63_EVAL_FROM: str | None = "20261208"
+R63_EVAL_TO: str | None = "20261210"
 R63_EXPECTED_EVAL: tuple | None = None
-R63_EVAL_PROC: str | None = None
+R63_EVAL_PROC: str | None = (
+    "range=o-start windows=start>=o-start device-agree=poststepper,ledstepper"
+    " breakdown=classify_run,cough_linked,fn_near3s,run_length feat=unused prob-breakdown=none"
+)
 R63_MARKER = "docs/log/r63-final-63.txt"  # 固定のパス。作るのは採点の入口（ステップ 9）
 R63_EVAL_WINDOW_PENDING = "（ステップ 7 で追記）"
 R63_EVAL_PENDING = "（評価用の記録の採否の後に追記）"

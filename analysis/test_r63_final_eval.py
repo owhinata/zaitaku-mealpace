@@ -236,8 +236,11 @@ class R1PreflightTest(Case):
         return err
 
     def test_pending_does_not_open(self):
-        # 実物の今の状態（評価側の 3 行が仮の文、定数が None）
-        pend = [(fixed_eval, "R63_MODEL", self.model_value)]
+        # 評価側の 3 行が仮の文、定数が None の状態（ステップ 7 の前の実物）
+        pend = [(fixed_eval, "R63_MODEL", self.model_value)] + [
+            (fixed_eval, k, None)
+            for k in ("R63_EVAL_FROM", "R63_EVAL_TO", "R63_EXPECTED_EVAL", "R63_EVAL_PROC")
+        ]
         self.write_decisions(self.repo, d53=self.d53_text(pend))
         err = self.check_stop("未定", const=pend)
         for k in ("R63_EVAL_FROM", "R63_EVAL_TO", "R63_EXPECTED_EVAL", "R63_EVAL_PROC"):
@@ -607,11 +610,8 @@ class R7ConstantsTest(unittest.TestCase):
         self.assertEqual(tm4.PROC_LINE, "M4-EVAL-PROC: " + PROC_VALUE)
 
     def test_real_constants_are_pending(self):
-        # この回では埋めない（メインが実機の計測の後に 0053 と同じコミットで埋める）
-        self.assertEqual(
-            fixed_eval.r63_eval_pending(),
-            ["R63_EVAL_FROM", "R63_EVAL_TO", "R63_EXPECTED_EVAL", "R63_EVAL_PROC"],
-        )
+        # 期間と採点の手順は埋めた（ステップ 7）。評価側の名前は採否の後（ステップ 8）
+        self.assertEqual(fixed_eval.r63_eval_pending(), ["R63_EXPECTED_EVAL"])
         with self.assertRaises(SystemExit) as cm:
             fixed_eval.assert_r63_eval([NAME])
         self.assertIn("未定", str(cm.exception))
