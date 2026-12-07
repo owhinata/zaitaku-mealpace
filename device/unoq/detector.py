@@ -21,6 +21,17 @@
   （H・F・D・T・E のどれも出さない）。--feat・--no-rpc とは併用しない。止まった
   ときの消灯は MCU の 2 秒（0049）が受け持つ。標準エラーには始めに code_sha256 の
   先頭 12 桁、終わりに窓の数と失敗の数を 1 行ずつ出す（窓ごとの値は出さない）。
+  試し（Issue #64、docs/decisions/0054。ブランチ trial/hop-100ms だけ。評価ではない）:
+      ... python3 -B detector.py --live --standalone --trial <変種> \\
+      --model m4-t4mm-4.npz --expect-config '<R63-CONFIG>' --expect-sha256 <sha256>
+      照合用: ... detector.py --replay --no-rpc --trial <変種> --model m4-t4mm-4.npz ...
+  変種は TRIAL_VARIANTS の 3 つ（h250・h100m2・h100m3）。ホップ（窓の格子）と、
+  後処理の前に平均する直近の窓の数と、緑の保持（2000 − ホップ ms）を変える。
+  --trial はこの 2 つの形だけで受け、ほかの組（--feat・--selftest・--standalone の
+  無い --live・ほかの重み）は始めない。--trial が無ければ前と同じ。試しでは
+  標準エラーに始めの変種の行と、処理時間の集計の行（TRIAL_REPORT_S ごとと終わり）を
+  出す（集計だけ。窓ごとの値・確率は出さない。0054 決定 3）。H 行の hop_ms は試しの
+  値になり、"trial"（変種の名前）・"trial_mean_n"・"trial_led_hold_ms" の鍵が付く。
 
 手順: 照合（features_np_ref.npz との差 1e-5、im2col の新旧の差 1e-6）→ 重み
 （--model。既定 m4-0038.npz）の sha256 と構成の照合（違えば消灯のまま 2 で終わる）→ 試しの推論
@@ -121,6 +132,21 @@ WRITER_JOIN_S = 2.0
 FMT = ".9g"
 EXIT_OK, EXIT_ERROR, EXIT_MISMATCH, EXIT_OVERRUN = 0, 1, 2, 3
 EXIT_STALL, EXIT_CLOSED, EXIT_HEARTBEAT = 4, 5, 6
+# 試し（Issue #64、docs/decisions/0054 決定 2）: 変種 → (ホップ ms, 平均する窓の数)。
+# 閉じた集合（ほかの組は試さない）。緑の保持は TRIAL_LED_SPAN_MS − ホップ
+TRIAL_VARIANTS = {"h250": (250, 1), "h100m2": (100, 2), "h100m3": (100, 3)}
+TRIAL_MODEL = "m4-t4mm-4.npz"
+# 試しの重みの構成と sha256（0053 の R63-CONFIG・R63-MODEL。analysis/fixed_eval.py の
+# R63_CONFIG・R63_MODEL と同じ値。装置には fixed_eval を配らないのでここに写し、
+# テストで fixed_eval と同じことを確かめる）。--trial では --expect-config・
+# --expect-sha256 がこの値でなければ始めない
+TRIAL_CONFIG = (
+    "set=mfe40 classifier=cnn seeds=0,1,2 hard_negative=none post=hyst"
+    " threshold=- enter=0.85 exit=0.65 cap_s=none refractory_s=0.5 arch=t4mm"
+)
+TRIAL_SHA256 = "f4483423636ddeef00159e97245208e9ed6c454b41e27805171cce375a9d0a35"
+TRIAL_REPORT_S = 60  # 集計の行の間隔（秒）
+TRIAL_LED_SPAN_MS = 2000  # 0018 の保持 2.0 秒
 
 
 class StdoutStall(Exception):
@@ -258,6 +284,11 @@ class Pipeline:
     への書き込み。ブロックが 2 つのホップにまたがるときはサンプルの数の割合で
     分ける）＋ 窓 k の処理（特徴量・CNN・後処理・LED・行の投入）＋ RPC の往復。
     lat_us = 窓 k の最後のサンプルを運んだブロックの到着から T 行の投入まで。
+
+    試し（#64）: hop16・hop_ms は窓の格子（既定 HOP16・HOP_MS）。上の 4000・250 は
+    既定の値。stats（TrialStats）が None でなければ、ライブで最初の窓の後の
+    ブロックごとに読みの遅れ（c − anchor、ms）を、窓ごとに proc・lat（ns）と
+    backlog（サンプル）だけを渡す。None なら何も呼ばない。
     """
 
     def __init__(
@@ -270,7 +301,13 @@ class Pipeline:
         clock_ns=time.perf_counter_ns,
         mono_ns=time.monotonic_ns,
         decim=None,
+        hop16=HOP16,
+        hop_ms=HOP_MS,
+        stats=None,
     ):
+        self.hop16 = hop16
+        self.hop_ms = hop_ms
+        self.stats = stats
         self.det = det
         self.out = out
         self.send_led = send_led
@@ -290,7 +327,7 @@ class Pipeline:
         self.last_window_ns = None  # 最後に窓を出した mono の時刻
 
     def window_t_ms(self, k):
-        return int(round(self.anchor + HOP_MS * k))
+        return int(round(self.anchor + self.hop_ms * k))
 
     def feed(self, block, arr_mono_ns, arr_perf_ns):
         c0 = self.clock()
@@ -301,6 +338,8 @@ class Pipeline:
         c = (arr_mono_ns - self.t0) / 1e6 - 1000.0 * self.frames / IN_HZ
         self.c_min = c if self.c_min is None else min(self.c_min, c)
         self.c_max = c if self.c_max is None else max(self.c_max, c)
+        if self.stats is not None and self.live and self.anchor is not None:
+            self.stats.read_delay(c - self.anchor)
         if self.k == 0:
             self.c_first.append(c)
         m = len(y)
@@ -310,7 +349,7 @@ class Pipeline:
         per = dt / m
         pos = 0
         while pos < m:
-            b = WINDOW + HOP16 * self.k
+            b = WINDOW + self.hop16 * self.k
             take = min(m - pos, b - self.n16)
             w0 = self.clock()
             i = self.n16 % WINDOW
@@ -319,7 +358,7 @@ class Pipeline:
             if take > first:
                 self.ring[: take - first] = y[pos + first : pos + take]
             dw = self.clock() - w0
-            lo = max(self.n16, b - HOP16)
+            lo = max(self.n16, b - self.hop16)
             hi = self.n16 + take
             if hi > lo:
                 self.in_acc += (per + dw / take) * (hi - lo)
@@ -358,6 +397,8 @@ class Pipeline:
                 backlog,
             )
         )
+        if self.stats is not None:
+            self.stats.window(proc, lat, backlog)
         self.in_acc = 0.0
         self.k += 1
         self.last_window_ns = self.mono()
@@ -369,6 +410,83 @@ class Pipeline:
             max(self.c_first) - min(self.c_first),
             self.c_min - self.anchor,
             self.c_max - self.anchor,
+        )
+
+
+# --- 試しの処理時間の集計（Issue #64、docs/decisions/0054 決定 3） ---
+
+
+class TrialStats:
+    """処理時間の数だけを持つ（メモリだけ）。受けるのは窓ごとの proc・lat（ns）と
+    backlog（サンプル）、ブロックごとの読みの遅れ（ms）だけで、確率・陽性・LED・
+    特徴量・波形は受けない。区切り（report_s 秒ごと）と全体の 2 つを持つ。
+    clock はテストで差し替える（既定 time.monotonic）。"""
+
+    def __init__(self, hop_ms, report_s, clock=time.monotonic):
+        self.hop_ns = hop_ms * 1e6
+        self.report_s = report_s
+        self.clock = clock
+        self.next_at = clock() + report_s
+        self.all = self._empty()
+        self.part = self._empty()
+
+    @staticmethod
+    def _empty():
+        return {"proc": [], "lat": [], "over": 0, "delay": None, "backlog": 0}
+
+    def window(self, proc_ns, lat_ns, backlog):
+        for s in (self.all, self.part):
+            s["proc"].append(proc_ns / 1e6)
+            s["lat"].append(lat_ns / 1e6)
+            if proc_ns > self.hop_ns:
+                s["over"] += 1
+            s["backlog"] = max(s["backlog"], int(backlog))
+
+    def read_delay(self, ms):
+        for s in (self.all, self.part):
+            s["delay"] = ms if s["delay"] is None else max(s["delay"], ms)
+
+    def due(self):
+        return self.clock() >= self.next_at
+
+    @staticmethod
+    def _text(s):
+        n = len(s["proc"])
+        parts = [f"ホップ {n}", f"ホップに収まらない {s['over']}"]
+        if n:
+            proc = np.asarray(s["proc"])
+            lat = np.asarray(s["lat"])
+            parts.append(
+                f"proc_ms 中央値 {np.median(proc):.1f}・95 パーセンタイル "
+                f"{np.percentile(proc, 95):.1f}・最大 {proc.max():.1f}"
+            )
+            parts.append(
+                f"lat_ms 中央値 {np.median(lat):.1f}・最大 {lat.max():.1f}"
+            )
+        d = s["delay"]
+        parts.append(
+            "読みの遅れの最大 " + ("-" if d is None else f"{d:.1f} ms")
+        )
+        parts.append(f"backlog の最大 {s['backlog']} サンプル")
+        return "、".join(parts)
+
+    def part_line(self, rpc_errors, overrun_lines):
+        """区切りの 1 行（標準エラー用の文）。区切りを始め直す。"""
+        text = (
+            f"試しの集計（直近 {self.report_s:g} 秒）: {self._text(self.part)}、"
+            f"rpc_errors={int(rpc_errors)}、overrun_lines={int(overrun_lines)}"
+        )
+        self.part = self._empty()
+        self.next_at = self.clock() + self.report_s
+        return text
+
+    def end_line(self, stop, rpc_errors, overrun_lines, cpu_s, wall_s):
+        """終わりの 1 行（全体）。cpu_s ÷ wall_s を足す。"""
+        ratio = cpu_s / wall_s if wall_s > 0 else 0.0
+        return (
+            f"試しの集計（全体、{stop}）: {self._text(self.all)}、"
+            f"rpc_errors={int(rpc_errors)}、overrun_lines={int(overrun_lines)}、"
+            f"cpu_s÷wall_s={ratio:.2f}"
         )
 
 
@@ -565,14 +683,27 @@ def code_sha256():
     )
 
 
-def header(model_sha, a, model):
+def trial_params(variant):
+    """試しの変種の値（H 行には trial・hop_ms・trial_mean_n・trial_led_hold_ms と
+    して平らに出す）。"""
+    hop_ms, mean_n = TRIAL_VARIANTS[variant]
+    return {
+        "variant": variant,
+        "hop_ms": hop_ms,
+        "mean_n": mean_n,
+        "led_hold_ms": TRIAL_LED_SPAN_MS - hop_ms,
+    }
+
+
+def header(model_sha, a, model, trial=None):
+    """trial（trial_params の戻り値）は試しのときだけ。無ければ前と同じ。"""
     h = {
         "fw": FW,
         "m4_config": model["config"],
         "model_sha256": model_sha,
         "code_sha256": code_sha256(),
         "window_ms": WINDOW_MS,
-        "hop_ms": HOP_MS,
+        "hop_ms": HOP_MS if trial is None else trial["hop_ms"],
         "input": "live" if a.live else "replay",
         "device": a.device if a.live else "stdin",
         "rpc": not a.no_rpc,
@@ -589,6 +720,12 @@ def header(model_sha, a, model):
     if a.feat:
         h["feature_set"] = fnp.FEAT82_SET
         h["feature_names"] = list(fnp.FEAT82_NAMES)
+    if trial is not None:
+        # H 行の値は平ら（数・文字列・真偽・文字列の配列。record.parse_detector_line
+        # が入れ子の辞書を受けない）なので、変種の値を平らな鍵で足す
+        h["trial"] = trial["variant"]
+        h["trial_mean_n"] = trial["mean_n"]
+        h["trial_led_hold_ms"] = trial["led_hold_ms"]
     return h
 
 
@@ -624,6 +761,15 @@ def parse_args(argv):
     ap.add_argument("--model", type=model_name, default=DEFAULT_MODEL)
     ap.add_argument("--expect-config", required=True)
     ap.add_argument("--expect-sha256", required=True)
+    # 試し（Issue #64、0054）。変種の名前 1 つだけ（ホップと平均の数を別に受けない）。
+    # 使い方の文（--trial を付けない起動の標準エラー）を前と同じにするため、
+    # help には出さない
+    ap.add_argument(
+        "--trial",
+        choices=tuple(TRIAL_VARIANTS),
+        default=None,
+        help=argparse.SUPPRESS,
+    )
     a = ap.parse_args(argv)
     if a.device is not None and not a.live:
         ap.error("--device は --live のときだけ")
@@ -633,6 +779,19 @@ def parse_args(argv):
         ap.error("--standalone では --feat を使わない（行を出さない）")
     if a.standalone and a.no_rpc:
         ap.error("--standalone では --no-rpc を使わない（目安だけを出す）")
+    if a.trial is not None:
+        if not (
+            (a.live and a.standalone and not a.no_rpc)
+            or (a.replay and a.no_rpc and not a.standalone)
+        ):
+            ap.error(
+                "--trial は --live --standalone か --replay --no-rpc のときだけ"
+                "（#64、0054）"
+            )
+        if a.feat:
+            ap.error("--trial では --feat を使わない（#64、0054）")
+        if a.model != TRIAL_MODEL:
+            ap.error(f"--trial では --model {TRIAL_MODEL} を付ける（#64、0054）")
     if a.live and a.device is None:
         a.device = audio_in.DEFAULT_DEVICE
     return a
@@ -658,6 +817,16 @@ def main(
     a = parse_args(argv)
     if model_path is None:
         model_path = HERE / a.model
+    if a.trial is not None and (
+        a.expect_config != TRIAL_CONFIG or a.expect_sha256 != TRIAL_SHA256
+    ):
+        # 試しの重みは R63 の構成と重みだけ（0054 決定 2）。読み込んだ重みとの
+        # 照合は下の verify が受け持つ
+        _log(
+            "試し（--trial）の --expect-config・--expect-sha256 が R63 の構成・重み"
+            "（0053）と違うので始めない（消灯のまま）"
+        )
+        return EXIT_MISMATCH
     if a.live:
         try:
             audio_in.check_device(a.device)
@@ -693,7 +862,17 @@ def main(
         )
         return EXIT_MISMATCH
     model_sha = m4_infer.sha256_file(model_path)
-    det = m4_infer.Detector(model, feat=a.feat)
+    trial = None if a.trial is None else trial_params(a.trial)
+    if trial is None:
+        det = m4_infer.Detector(model, feat=a.feat)
+    else:
+        det = m4_infer.Detector(
+            model,
+            feat=a.feat,
+            hop_s=trial["hop_ms"] / 1000,
+            mean_n=trial["mean_n"],
+            led_hold_ms=trial["led_hold_ms"],
+        )
     # 試しの推論（測らない。最初の窓の遅れを避ける。状態は進めない）
     zeros = np.zeros(WINDOW, dtype=np.float32)
     det.prob(det.features(zeros)[0])
@@ -702,7 +881,21 @@ def main(
     if stdin_fd is None:
         stdin_fd = sys.stdin.buffer.fileno()
     # スレッド数は writer のスレッドを起こす前に数える（BLAS のスレッドの確かめ）
-    head = header(model_sha, a, model)
+    head = header(model_sha, a, model, trial)
+    stats = None
+    if trial is not None:
+        mean = (
+            "平均しない"
+            if trial["mean_n"] == 1
+            else f"直近 {trial['mean_n']} 窓の平均"
+        )
+        _log(
+            f"試し（#64、0054。評価ではない）: {trial['variant']}、"
+            f"ホップ {trial['hop_ms']} ms、{mean}、"
+            f"緑の保持 {trial['led_hold_ms']} ms"
+            f"（code_sha256 先頭 12 桁 {head['code_sha256'][:12]}）"
+        )
+        stats = TrialStats(trial["hop_ms"], TRIAL_REPORT_S)
     if a.standalone:
         out = NullOutput()
         _log(
@@ -717,7 +910,13 @@ def main(
     pipe = None
     old = {}
     if threading.current_thread() is threading.main_thread():
-        for s in (signal.SIGTERM, signal.SIGHUP):
+        # 試しは端末の Ctrl-C で止める。timeout --foreground が SIGINT を子にも
+        # 送るので、2 回目の SIGINT で後始末を途中で抜けないように、試しでは
+        # SIGINT も同じ扱いにする（後始末の間は無視）
+        sigs = (signal.SIGTERM, signal.SIGHUP)
+        if trial is not None:
+            sigs += (signal.SIGINT,)
+        for s in sigs:
             old[s] = signal.signal(s, _raise_stop)
     try:
         out.put(emit("H", head), check=False)
@@ -731,7 +930,19 @@ def main(
         else:
             src = audio_in.ReplayInput(stdin_fd)
         send = rpc.set if rpc is not None else (lambda led: None)
-        pipe = Pipeline(det, out, send, a.live, t0_ns)
+        if trial is None:
+            pipe = Pipeline(det, out, send, a.live, t0_ns)
+        else:
+            pipe = Pipeline(
+                det,
+                out,
+                send,
+                a.live,
+                t0_ns,
+                hop16=16 * trial["hop_ms"],
+                hop_ms=trial["hop_ms"],
+                stats=stats,
+            )
         # 標準入力を見るのは record.py から起動したライブだけ（単独モードの
         # 標準入力は /dev/null。読むと EOF で止まる）
         watch_stdin = a.live and not a.standalone
@@ -779,6 +990,13 @@ def main(
             ):
                 rpc.set(mcu_rpc.STATE_OFF)
                 idle_sent = True
+            if stats is not None and stats.due():
+                _log(
+                    stats.part_line(
+                        rpc.errors if rpc is not None else 0,
+                        getattr(src, "overrun_lines", 0),
+                    )
+                )
     except StdoutStall:
         stop, code = "stdout-stall", EXIT_STALL
         _log("標準出力が詰まったので止める（消灯）")
@@ -829,6 +1047,16 @@ def main(
     out.put(emit("E", end), check=False)
     if code != EXIT_STALL:
         out.finish()
+    if stats is not None:
+        _log(
+            stats.end_line(
+                stop,
+                end["rpc_errors"],
+                end["overrun_lines"],
+                end["cpu_s"],
+                end["wall_s"],
+            )
+        )
     if a.standalone:
         _log(
             f"終わり（{stop}）windows={end['windows']}"

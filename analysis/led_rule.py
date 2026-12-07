@@ -23,9 +23,13 @@ GREEN_HOLD_MS = 1750
 class LedStepper:
     """0018 の規則を 1 窓ずつ進める（装置の detector.py と PC で同じコード。
     #47）。step(w, p) は窓の開始 w（ms）と positive からその窓の led（1 / 2）。
-    w が前の窓より大きくなければ ValueError。"""
+    w が前の窓より大きくなければ ValueError。
+    hold_ms（既定 GREEN_HOLD_MS）は緑の保持。試し（Issue #64、
+    docs/decisions/0054）では 2000 − ホップ（ms）を渡す（ホップ 100 ms で 1900、
+    0018 の保持 2.0 秒を保つ）。led_states は既定で回す。"""
 
-    def __init__(self):
+    def __init__(self, hold_ms=GREEN_HOLD_MS):
+        self.hold_ms = hold_ms
         self.last_w: int | None = None
         self.prev: int | None = None
 
@@ -40,7 +44,7 @@ class LedStepper:
             self.last_w = w
         return (
             LED_GREEN
-            if self.last_w is not None and w - self.last_w <= GREEN_HOLD_MS
+            if self.last_w is not None and w - self.last_w <= self.hold_ms
             else LED_YELLOW
         )
 
