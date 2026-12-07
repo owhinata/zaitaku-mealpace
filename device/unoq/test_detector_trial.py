@@ -117,6 +117,17 @@ def fixture():
     return _FIX
 
 
+@contextlib.contextmanager
+def syn_trial_constants():
+    """テストの間だけ、試しの期待の構成・sha256 を合成の重み（陽性が出るように
+    作ったもの）の値に差し替える（装置の値は TrialGuardTest で確かめる）。"""
+    f = fixture()
+    with mock.patch.object(detector, "TRIAL_CONFIG", CFG), mock.patch.object(
+        detector, "TRIAL_SHA256", f["syn_sha"]
+    ):
+        yield
+
+
 def burst_pcm(seconds):
     """合成の PCM の 8 秒目から seconds 秒（振幅の大きい区間 10〜12 秒を含む。
     合成の重みで陽性と顔 2 が出る）。"""
@@ -621,7 +632,7 @@ class TrialReplayTest(unittest.TestCase):
         f = self.f
         outs = {}
         for v in detector.TRIAL_VARIANTS:
-            with self.subTest(variant=v):
+            with self.subTest(variant=v), syn_trial_constants():
                 outs[v] = self.check(
                     v, f["syn"], CFG, f["syn_sha"], f["syn_model"], True
                 )
@@ -768,7 +779,7 @@ class TrialStandaloneTest(unittest.TestCase):
             try:
                 with contextlib.redirect_stderr(err), mock.patch.object(
                     detector, "TRIAL_REPORT_S", 0.5
-                ):
+                ), syn_trial_constants():
                     rc = detector.main(
                         [
                             "--live",
@@ -815,7 +826,17 @@ class TrialStandaloneTest(unittest.TestCase):
                 self.assertTrue(ln.startswith("detector: "), ln)
                 self.assertIsNone(re.match(r"[HFDTE] ", ln[10:]), ln)
         # 同じ入力の窓ごとの prob（再生、行あり）の文字列が標準エラーに無い
-        rc2, lines, _ = run_replay_inproc(
+        with syn_trial_constants():
+            rc2, lines, _ = self.replay_probs()
+        self.assertEqual(rc2, 0)
+        probs = [ln.split()[3] for ln in lines if ln.startswith("D ")]
+        self.assertTrue(probs)
+        for p in probs:
+            if len(p) >= 6:
+                self.assertNotIn(p, err)
+
+    def replay_probs(self):
+        return run_replay_inproc(
             [
                 "--replay",
                 "--no-rpc",
@@ -831,12 +852,6 @@ class TrialStandaloneTest(unittest.TestCase):
             burst_pcm(5),
             self.f["syn"],
         )
-        self.assertEqual(rc2, 0)
-        probs = [ln.split()[3] for ln in lines if ln.startswith("D ")]
-        self.assertTrue(probs)
-        for p in probs:
-            if len(p) >= 6:
-                self.assertNotIn(p, err)
 
     def test_t9_sigint_stops_with_signal(self):
         before = signal.getsignal(signal.SIGINT)
@@ -848,6 +863,109 @@ class TrialStandaloneTest(unittest.TestCase):
         self.assertEqual(log[-2:], [0, "close"])
         # 後始末の後は SIGINT の扱いを戻す
         self.assertIs(signal.getsignal(signal.SIGINT), before)
+
+
+class TrialGuardTest(unittest.TestCase):
+    """--trial の重みは R63 の構成・重みだけ（期待の値と、読み込んだファイル）。
+    違えば入力を開く前に 2 で止まる（H 行なし、RPC を開かない、入力の子を
+    起こさない）。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.f = fixture()
+
+    def test_g1_constants_equal_fixed_eval(self):
+        cfg63, sha63 = r63()
+        self.assertEqual(detector.TRIAL_CONFIG, cfg63)
+        self.assertEqual(detector.TRIAL_SHA256, sha63)
+        self.assertEqual(
+            detector.TRIAL_SHA256,
+            "f4483423636ddeef00159e97245208e9ed6c454b41e27805171cce375a9d0a35",
+        )
+        self.assertEqual(m4_infer.sha256_file(HERE / T4MM), detector.TRIAL_SHA256)
+        self.assertEqual(
+            m4_infer.load_model(HERE / T4MM)["config"], detector.TRIAL_CONFIG
+        )
+
+    def run_guarded(self, mode, cfg, sha, model_path=None):
+        with tempfile.TemporaryDirectory() as d:
+            mark = pathlib.Path(d) / "started"
+            fake = [sys.executable, "-I", "-c", f"open({str(mark)!r}, 'w').close()"]
+            if mode == "live":
+                head = ["--live", "--standalone"]
+            else:
+                head = ["--replay", "--no-rpc"]
+            r, w = os.pipe()
+            os.close(w)
+            out, err = io.StringIO(), io.StringIO()
+            try:
+                with contextlib.redirect_stderr(err):
+                    rc = detector.main(
+                        head
+                        + ["--trial", "h100m3", "--model", T4MM]
+                        + ["--expect-config", cfg, "--expect-sha256", sha],
+                        open_link=lambda: self.fail("RPC を開いた"),
+                        live_argv=fake,
+                        stdin_fd=r,
+                        stdout=out,
+                        model_path=model_path,
+                    )
+            finally:
+                os.close(r)
+            time.sleep(0.2)
+            started = mark.exists()
+        return rc, out.getvalue(), err.getvalue(), started
+
+    def test_g2_wrong_expect_values_stop_before_start(self):
+        cfg63, sha63 = r63()
+        for mode in ("live", "replay"):
+            for cfg, sha in (
+                (CFG, M4_SHA),
+                (cfg63, M4_SHA),
+                (CFG, sha63),
+                (CFG, self.f["syn_sha"]),
+            ):
+                with self.subTest(mode=mode, cfg=cfg[-9:], sha=sha[:4]):
+                    rc, out, err, started = self.run_guarded(
+                        mode, cfg, sha, model_path=self.f["syn"]
+                    )
+                    self.assertEqual(rc, detector.EXIT_MISMATCH)
+                    self.assertEqual(out, "")
+                    self.assertFalse(started)
+                    self.assertIn("R63 の構成・重み（0053）と違うので始めない", err)
+                    # 照合（重みを読む）より前に止まる
+                    self.assertNotIn("重みの sha256", err)
+
+    def test_g3_other_file_under_trial_name_stops(self):
+        """期待の値が R63 でも、--model m4-t4mm-4.npz の中身が違えば止まる。"""
+        cfg63, sha63 = r63()
+        for mode in ("live", "replay"):
+            with self.subTest(mode=mode):
+                rc, out, err, started = self.run_guarded(
+                    mode, cfg63, sha63, model_path=self.f["syn"]
+                )
+                self.assertEqual(rc, detector.EXIT_MISMATCH)
+                self.assertEqual(out, "")
+                self.assertFalse(started)
+                self.assertIn("重みの sha256: 不一致", err)
+                self.assertIn("照合が通らないので始めない", err)
+
+    def test_g4_without_trial_expect_values_are_not_fixed(self):
+        """--trial が無ければ期待の値の制限は無い（前と同じ。I3）。"""
+        rc, lines, err = run_replay_inproc(
+            [
+                "--replay",
+                "--no-rpc",
+                "--expect-config",
+                CFG,
+                "--expect-sha256",
+                self.f["syn_sha"],
+            ],
+            burst_pcm(2),
+            self.f["syn"],
+        )
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("R63 の構成・重み", err)
 
 
 class TrialStaticTest(unittest.TestCase):

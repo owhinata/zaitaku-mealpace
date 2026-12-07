@@ -282,6 +282,170 @@ class SessionPathTest(unittest.TestCase):
         self.assertTrue((raw.parent.parent / ".git").exists())
 
 
+FAKE_SSH = r"""#!/bin/sh
+# 偽の ssh: 呼ばれた引数を記録し、最後の引数（UNO Q で走るコマンド）を
+# FAKE_HOME をホームにしてこの PC の sh で走らせる。FAKE_SSH_FAIL なら 255
+echo "ssh $*" >> "$FAKE_LOG"
+if [ -n "$FAKE_SSH_FAIL" ]; then exit 255; fi
+for last; do :; done
+HOME="$FAKE_HOME" exec sh -c "$last"
+"""
+FAKE_RSYNC = r"""#!/bin/sh
+# 偽の rsync: 引数と、標準入力の一覧の行数を記録するだけ（送らない）
+n=$(wc -l)
+echo "rsync $* lines=$n" >> "$FAKE_LOG"
+"""
+
+
+class CMakeTrialTargetTest(unittest.TestCase):
+    """deploy-unoq-trial: 検査 → UNO Q の上の確かめ（偽の ssh）→ rsync（偽）の順。
+    ブランチの deploy-unoq は止まる。ビルドのディレクトリは一時ディレクトリ。
+    実機・本物の ssh・rsync は使わない。"""
+
+    @classmethod
+    def setUpClass(cls):
+        import shutil, subprocess
+
+        cls.sp = subprocess
+        cmake = shutil.which("cmake")
+        if cmake is None:
+            raise unittest.SkipTest("cmake が無い")
+        cls.tmp = tempfile.TemporaryDirectory()
+        t = Path(cls.tmp.name)
+        cls.log = t / "log"
+        cls.home = t / "home"
+        for name, body in (("ssh", FAKE_SSH), ("rsync", FAKE_RSYNC)):
+            p = t / f"fake-{name}"
+            p.write_text(body, encoding="utf-8")
+            p.chmod(0o755)
+        cls.build = t / "build"
+        r = subprocess.run(
+            [
+                cmake,
+                "-S",
+                str(HERE.parent),
+                "-B",
+                str(cls.build),
+                "-DSKETCH_NAME=unoq_mcu",
+                f"-DARDUINO_CLI={shutil.which('true')}",
+                f"-DSSH={t / 'fake-ssh'}",
+                f"-DRSYNC={t / 'fake-rsync'}",
+                "-DUNOQ_HOST=fakehost",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if r.returncode != 0:
+            cls.tmp.cleanup()
+            raise AssertionError(f"cmake の configure が失敗: {r.stderr[-1000:]}")
+        cls.cmake = cmake
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def setUp(self):
+        import shutil
+
+        if self.home.exists():
+            shutil.rmtree(self.home)
+        self.home.mkdir()
+        if self.log.exists():
+            self.log.unlink()
+
+    def run_target(self, target, fail_ssh=False):
+        env = dict(os.environ)
+        env.update(FAKE_LOG=str(self.log), FAKE_HOME=str(self.home))
+        env.pop("FAKE_SSH_FAIL", None)
+        if fail_ssh:
+            env["FAKE_SSH_FAIL"] = "1"
+        r = self.sp.run(
+            [self.cmake, "--build", str(self.build), "--target", target],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=120,
+        )
+        log = (
+            self.log.read_text(encoding="utf-8").splitlines()
+            if self.log.exists()
+            else []
+        )
+        return r.returncode, log, r.stdout + r.stderr
+
+    def assertStopped(self, rc, log, out, text):
+        self.assertNotEqual(rc, 0)
+        self.assertEqual([ln.split()[0] for ln in log], ["ssh"])
+        if text:
+            self.assertIn(text, out)
+
+    def test_k1_order_checks_then_remote_then_rsync(self):
+        rc, log, out = self.run_target("deploy-unoq-trial")
+        self.assertEqual(rc, 0, out[-2000:])
+        self.assertEqual([ln.split()[0] for ln in log], ["ssh", "rsync"])
+        ssh = log[0]
+        self.assertIn("-o BatchMode=yes", ssh)
+        self.assertIn(" fakehost ", ssh)
+        self.assertIn("t=zaitaku-mealpace-trial; d=zaitaku-mealpace-device;", ssh)
+        self.assertTrue(
+            log[1].endswith("fakehost:zaitaku-mealpace-trial/ lines=15"), log[1]
+        )
+        self.assertIn("--files-from=-", log[1])
+        # 生成された命令の順: 一覧の検査 2 つ → ssh → rsync
+        mk = (
+            self.build / "CMakeFiles" / "deploy-unoq-trial.dir" / "build.make"
+        ).read_text(encoding="utf-8")
+        i_grep = mk.index("DEPLOY_FILES に配れない行がある")
+        i_real = mk.index("device/unoq/ の普通のファイルではない")
+        i_ssh = mk.index("fake-ssh")
+        i_rsync = mk.index("fake-rsync")
+        self.assertLess(i_grep, i_real)
+        self.assertLess(i_real, i_ssh)
+        self.assertLess(i_ssh, i_rsync)
+        # 別々の実体のディレクトリが両方あっても通る
+        (self.home / "zaitaku-mealpace-trial").mkdir()
+        (self.home / "zaitaku-mealpace-device").mkdir()
+        self.log.unlink()
+        rc, log, out = self.run_target("deploy-unoq-trial")
+        self.assertEqual(rc, 0, out[-2000:])
+        self.assertEqual([ln.split()[0] for ln in log], ["ssh", "rsync"])
+
+    def test_k2_trial_is_symlink(self):
+        (self.home / "elsewhere").mkdir()
+        (self.home / "zaitaku-mealpace-trial").symlink_to(self.home / "elsewhere")
+        self.assertStopped(
+            *self.run_target("deploy-unoq-trial"), "シンボリックリンク（配らない）"
+        )
+
+    def test_k3_trial_is_not_directory(self):
+        (self.home / "zaitaku-mealpace-trial").write_text("x", encoding="utf-8")
+        self.assertStopped(
+            *self.run_target("deploy-unoq-trial"), "ディレクトリではない（配らない）"
+        )
+
+    def test_k4_same_place_as_device_dir(self):
+        (self.home / "zaitaku-mealpace-trial").mkdir()
+        (self.home / "zaitaku-mealpace-device").symlink_to(
+            self.home / "zaitaku-mealpace-trial"
+        )
+        self.assertStopped(
+            *self.run_target("deploy-unoq-trial"),
+            "実体が ~/zaitaku-mealpace-device と同じ",
+        )
+
+    def test_k5_ssh_failure_stops(self):
+        self.assertStopped(
+            *self.run_target("deploy-unoq-trial", fail_ssh=True), None
+        )
+
+    def test_k6_deploy_unoq_is_refused_on_this_branch(self):
+        rc, log, out = self.run_target("deploy-unoq")
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(log, [])  # ssh も rsync も呼ばない
+        self.assertIn("deploy-unoq-trial を使う", out)
+
+
 class HeaderTest(unittest.TestCase):
     def test_h1_trial_keys(self):
         exp = dict(EXP, code_sha256="cd" * 32)

@@ -136,6 +136,15 @@ EXIT_STALL, EXIT_CLOSED, EXIT_HEARTBEAT = 4, 5, 6
 # 閉じた集合（ほかの組は試さない）。緑の保持は TRIAL_LED_SPAN_MS − ホップ
 TRIAL_VARIANTS = {"h250": (250, 1), "h100m2": (100, 2), "h100m3": (100, 3)}
 TRIAL_MODEL = "m4-t4mm-4.npz"
+# 試しの重みの構成と sha256（0053 の R63-CONFIG・R63-MODEL。analysis/fixed_eval.py の
+# R63_CONFIG・R63_MODEL と同じ値。装置には fixed_eval を配らないのでここに写し、
+# テストで fixed_eval と同じことを確かめる）。--trial では --expect-config・
+# --expect-sha256 がこの値でなければ始めない
+TRIAL_CONFIG = (
+    "set=mfe40 classifier=cnn seeds=0,1,2 hard_negative=none post=hyst"
+    " threshold=- enter=0.85 exit=0.65 cap_s=none refractory_s=0.5 arch=t4mm"
+)
+TRIAL_SHA256 = "f4483423636ddeef00159e97245208e9ed6c454b41e27805171cce375a9d0a35"
 TRIAL_REPORT_S = 60  # 集計の行の間隔（秒）
 TRIAL_LED_SPAN_MS = 2000  # 0018 の保持 2.0 秒
 
@@ -808,6 +817,16 @@ def main(
     a = parse_args(argv)
     if model_path is None:
         model_path = HERE / a.model
+    if a.trial is not None and (
+        a.expect_config != TRIAL_CONFIG or a.expect_sha256 != TRIAL_SHA256
+    ):
+        # 試しの重みは R63 の構成と重みだけ（0054 決定 2）。読み込んだ重みとの
+        # 照合は下の verify が受け持つ
+        _log(
+            "試し（--trial）の --expect-config・--expect-sha256 が R63 の構成・重み"
+            "（0053）と違うので始めない（消灯のまま）"
+        )
+        return EXIT_MISMATCH
     if a.live:
         try:
             audio_in.check_device(a.device)

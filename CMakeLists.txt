@@ -148,9 +148,14 @@ add_custom_target(deploy-unoq
 # ディレクトリに置かない）。ビルドのディレクトリはワークツリーの build-unoq-trial:
 #   cmake -S . -B build-unoq-trial -DSKETCH_NAME=unoq_mcu -DPYTHON3=<main の .venv>/bin/python3
 #   cmake --build build-unoq-trial --target deploy-unoq-trial
+# rsync の前に UNO Q の上を確かめる（ssh。決まったコマンドで、変えるのは宛先だけ）: ~/zaitaku-mealpace-trial が
+# シンボリックリンクでない、あればディレクトリで、その実体が ~/zaitaku-mealpace-device の実体と違う。どれかに外れるか、
+# ssh そのものが失敗すれば止まる（R63 の配置を上書きしない。0054 の I6）。
+find_program(SSH ssh)
 add_custom_target(deploy-unoq-trial
   COMMAND sh -c "if grep -n -E '^/|[.][.]|(^|/)data/' \"$1\"; then echo 'DEPLOY_FILES に配れない行がある（絶対パス、..、data/）' >&2; exit 1; fi" sh ${UNOQ_DEPLOY_LIST}
   COMMAND sh -c "root=$(realpath -e \"$1\") && d=$(realpath -e \"$1/device/unoq\") && a=$(realpath -e \"$1/analysis\") || exit 1; while IFS= read -r f || [ -n \"$f\" ]; do [ -z \"$f\" ] && continue; p=\"$d/$f\"; r=$(realpath -e \"$p\") || { echo \"DEPLOY_FILES の $f が無い\" >&2; exit 1; }; case \"$(realpath --relative-to=\"$root\" \"$r\")\" in data/*|*/data/*) echo \"DEPLOY_FILES の $f は data/ の中を指す\" >&2; exit 1;; esac; if [ -L \"$p\" ]; then { [ -f \"$r\" ] && { [ \"$(dirname \"$r\")\" = \"$a\" ] || { [ \"$(dirname \"$r\")\" = \"$a/models\" ] && case \"$r\" in *.npz) true;; *) false;; esac; }; }; } || { echo \"DEPLOY_FILES の $f は analysis/ の直下の普通のファイル（または analysis/models/ の直下の .npz）を指すリンクではない\" >&2; exit 1; }; elif ! { [ -f \"$p\" ] && [ \"$(dirname \"$r\")\" = \"$d\" ]; }; then echo \"DEPLOY_FILES の $f は device/unoq/ の普通のファイルではない\" >&2; exit 1; fi; done < \"$2\"" sh ${CMAKE_SOURCE_DIR} ${UNOQ_DEPLOY_LIST}
+  COMMAND ${SSH} -T -o BatchMode=yes -o ConnectTimeout=5 ${UNOQ_HOST} "cd || exit 1; t=zaitaku-mealpace-trial; d=zaitaku-mealpace-device; if [ -L \"$t\" ]; then echo \"~/$t がシンボリックリンク（配らない）\" >&2; exit 1; fi; if [ -e \"$t\" ]; then if [ ! -d \"$t\" ]; then echo \"~/$t がディレクトリではない（配らない）\" >&2; exit 1; fi; rt=$(realpath -e \"$t\") || exit 1; if [ -e \"$d\" ]; then rd=$(realpath -e \"$d\") || exit 1; if [ \"$rt\" = \"$rd\" ]; then echo \"~/$t の実体が ~/$d と同じ（配らない）\" >&2; exit 1; fi; fi; fi"
   COMMAND sh -c "list=$(grep -v '[.]service$' \"$1\") || { echo 'DEPLOY_FILES から配る行が無い' >&2; exit 1; }; printf '%s\\n' \"$list\" | \"$2\" -a --copy-links --files-from=- \"$3\" \"$4\"" sh ${UNOQ_DEPLOY_LIST} ${RSYNC} ${CMAKE_SOURCE_DIR}/device/unoq/ ${UNOQ_HOST}:zaitaku-mealpace-trial/
   COMMENT "UNO Q の Linux 側へ試しを配る（${UNOQ_HOST}:zaitaku-mealpace-trial/。*.service を除く）"
   VERBATIM)
