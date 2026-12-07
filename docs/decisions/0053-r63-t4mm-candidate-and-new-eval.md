@@ -143,7 +143,7 @@ R63-POST: variant=h100m3 hop_ms=100 mean=causal mean_n=3 led_hold_ms=1900
 - 印は `docs/log/r63-final-63.txt`（固定のパス）。
 
 ```
-R63-EVAL-WINDOW: （0055 で追記）
+R63-EVAL-WINDOW: from=2026-12-07T18:40+09:00 to=2026-12-10
 R63-EVAL: （評価用の記録の採否の後に追記）
 R63-EVAL-PROC: range=o-start windows=start>=o-start device-agree=poststepper,ledstepper breakdown=classify_run,cough_linked,fn_near3s,run_length feat=unused prob-breakdown=none
 ```
@@ -279,6 +279,11 @@ R63-EVAL-PROC: range=o-start windows=start>=o-start device-agree=poststepper,led
   `from=2026-12-07T<HH:MM>+09:00 to=2026-12-10` の形で埋める。期間の始まりは日ではなく分までの時刻（時差つき）で、6.1 の「翌日から」は 0055 の 6 の規則
   （行を入れたコミットの時刻 < `from` ≤ セッションの始まり、始まりの日 ≤ `to`）に置き換わる。それまで評価の `meal` を録らない。
 - `R63-EVAL`・`R63-EVAL-PROC` は変えていない。
+
+## 追記（2026-12-07、期間）: 評価の期間を `from=2026-12-07T18:40+09:00 to=2026-12-10` にした（0055 の 6）
+
+- 着けた `water` 30 分（`20261207-174641_self_water`、`record.py --candidate r63 --feat --no-rpc`、ホップ 100 ms）が 0055 の 7.4 の線を満たしたので、期間の行と定数（`R63_EVAL_FROM`・`R63_EVAL_FROM_TIME`）を埋めた。
+- 評価側は、18:40（+09:00）以降に始めて採用になった最初の `meal` 1 本。この行を入れたコミットの時刻が `from` より前であることは、コミットの直後に git で確かめて docs/log/2026-12-07.md に書く。
 
 ## 結果（未実施）
 

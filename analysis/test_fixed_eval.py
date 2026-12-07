@@ -432,12 +432,12 @@ class F7R63Lines(unittest.TestCase):
         )
         # 採点の手順はステップ 7 で入れた。期間は 0055 の 6 で仮の文に戻した（from の日と
         # 時刻は着けた water の後にメインが埋める）。評価側の名前はまだ仮の文（ステップ 8）
-        self.assertIsNone(fixed_eval.R63_EVAL_FROM)
-        self.assertIsNone(fixed_eval.R63_EVAL_FROM_TIME)
+        self.assertEqual(fixed_eval.R63_EVAL_FROM, "20261207")
+        self.assertEqual(fixed_eval.R63_EVAL_FROM_TIME, "18:40")
         self.assertEqual(fixed_eval.R63_EVAL_TZ, "+09:00")
         self.assertEqual(fixed_eval.R63_EVAL_TO, "20261210")
         self.assertIn(
-            "R63-EVAL-WINDOW: （0055 で追記）",
+            "R63-EVAL-WINDOW: from=2026-12-07T18:40+09:00 to=2026-12-10",
             _decision_lines(fixed_eval.R63_DECISION, "R63-EVAL-WINDOW"),
         )
         self.assertIsNone(fixed_eval.R63_EXPECTED_EVAL)
@@ -627,12 +627,17 @@ class F9R63PostAndPeriod(unittest.TestCase):
                 fixed_eval.r63_post()
 
     def test_pending_form(self):
-        self.assertTrue(fixed_eval.r63_eval_window_pending())
-        self.assertIsNone(fixed_eval.r63_eval_from_dt())
-        self.assertIn("R63-EVAL-WINDOW: （0055 で追記）", fixed_eval.r63_expected_lines())
-        self.assertIn("R63_EVAL_FROM_TIME", fixed_eval.r63_eval_pending())
-        with self.assertRaises(ValueError):
-            fixed_eval.r63_in_eval_window("20261207-190000_self_meal")
+        # 期間は 12/7 に埋めた。未定の形は定数を None に差し替えて見る
+        a, b, c = self.period(None, None)
+        with a, b, c:
+            self.assertTrue(fixed_eval.r63_eval_window_pending())
+            self.assertIsNone(fixed_eval.r63_eval_from_dt())
+            self.assertIn(
+                "R63-EVAL-WINDOW: （0055 で追記）", fixed_eval.r63_expected_lines()
+            )
+            self.assertIn("R63_EVAL_FROM_TIME", fixed_eval.r63_eval_pending())
+            with self.assertRaises(ValueError):
+                fixed_eval.r63_in_eval_window("20261207-190000_self_meal")
         # 日だけ・時刻だけ埋めても仮の文のまま
         for frm, t in (("20261207", None), (None, "18:40")):
             with self.subTest(frm=frm, t=t):

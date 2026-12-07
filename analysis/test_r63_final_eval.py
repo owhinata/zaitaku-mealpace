@@ -616,7 +616,7 @@ class R7ConstantsTest(unittest.TestCase):
         # 着けた water の後にメインが埋める）。評価側の名前は採否の後（ステップ 8）
         self.assertEqual(
             fixed_eval.r63_eval_pending(),
-            ["R63_EVAL_FROM", "R63_EVAL_FROM_TIME", "R63_EXPECTED_EVAL"],
+            ["R63_EXPECTED_EVAL"],
         )
         with self.assertRaises(SystemExit) as cm:
             fixed_eval.assert_r63_eval([NAME])

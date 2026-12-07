@@ -299,8 +299,9 @@ class V3SessionCheck(unittest.TestCase):
 
     def test_item10_period(self):
         name_ok = "20261207-184000_self_meal"
-        # 期間が未定: 当たる（ほかの項目は別の行で読める）
-        got = self.items(r63_session(self.root, name_ok))
+        # 期間が未定（定数を None に差し替える）: 当たる（ほかの項目は別の行で読める）
+        with self.period(frm=None, t=None):
+            got = self.items(r63_session(self.root, name_ok))
         self.assertIn("期間が未定", got["10"])
         self.assertTrue(got["10"].endswith("→ 当たる"), got["10"])
         for k in ("1", "2", "3", "4", "7"):

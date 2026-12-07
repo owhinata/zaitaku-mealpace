@@ -309,8 +309,8 @@ R63_POST = "variant=h100m3 hop_ms=100 mean=causal mean_n=3 led_hold_ms=1900"
 # R63_EVAL_FROM_TIME（HH:MM）・R63_EVAL_TZ の時刻から R63_EVAL_TO の日の終わりまで。
 # None の間は 0053 の仮の文。日単位の検査（assert_r63_train の (iv)・assert_r63_eval）は
 # R63_EVAL_FROM の日を使い、時刻の検査は r63_in_eval_window。
-R63_EVAL_FROM: str | None = None
-R63_EVAL_FROM_TIME: str | None = None
+R63_EVAL_FROM: str | None = "20261207"
+R63_EVAL_FROM_TIME: str | None = "18:40"
 R63_EVAL_TZ = "+09:00"
 R63_EVAL_TO: str | None = "20261210"
 R63_EXPECTED_EVAL: tuple | None = None
