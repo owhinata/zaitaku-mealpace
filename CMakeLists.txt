@@ -132,9 +132,25 @@ add_custom_target(record
 set(UNOQ_HOST "arduino@unoq.local" CACHE STRING "deploy-unoq の宛先（ssh の user@host）")
 set(UNOQ_DEPLOY_LIST "${CMAKE_SOURCE_DIR}/device/unoq/DEPLOY_FILES")
 find_program(RSYNC rsync)
+# 試用ブランチ trial/hop-100ms（Issue #64、docs/decisions/0054）: このブランチからは deploy-unoq を使わない
+# （UNO Q の ~/zaitaku-mealpace-device/ は R63 の評価の配置で、試しの前後でバイト単位で同じにする。0054 の I6）。
+# 最初の COMMAND で止まり、後ろの COMMAND は走らない。配るのは下の deploy-unoq-trial だけ。
 add_custom_target(deploy-unoq
+  COMMAND sh -c "echo 'このブランチ（trial/hop-100ms、docs/decisions/0054）からは deploy-unoq を使わない（~/zaitaku-mealpace-device/ を上書きしない）。cmake --build build-unoq-trial --target deploy-unoq-trial を使う' >&2; exit 1"
   COMMAND sh -c "if grep -n -E '^/|[.][.]|(^|/)data/' \"$1\"; then echo 'DEPLOY_FILES に配れない行がある（絶対パス、..、data/）' >&2; exit 1; fi" sh ${UNOQ_DEPLOY_LIST}
   COMMAND sh -c "root=$(realpath -e \"$1\") && d=$(realpath -e \"$1/device/unoq\") && a=$(realpath -e \"$1/analysis\") || exit 1; while IFS= read -r f || [ -n \"$f\" ]; do [ -z \"$f\" ] && continue; p=\"$d/$f\"; r=$(realpath -e \"$p\") || { echo \"DEPLOY_FILES の $f が無い\" >&2; exit 1; }; case \"$(realpath --relative-to=\"$root\" \"$r\")\" in data/*|*/data/*) echo \"DEPLOY_FILES の $f は data/ の中を指す\" >&2; exit 1;; esac; if [ -L \"$p\" ]; then { [ -f \"$r\" ] && { [ \"$(dirname \"$r\")\" = \"$a\" ] || { [ \"$(dirname \"$r\")\" = \"$a/models\" ] && case \"$r\" in *.npz) true;; *) false;; esac; }; }; } || { echo \"DEPLOY_FILES の $f は analysis/ の直下の普通のファイル（または analysis/models/ の直下の .npz）を指すリンクではない\" >&2; exit 1; }; elif ! { [ -f \"$p\" ] && [ \"$(dirname \"$r\")\" = \"$d\" ]; }; then echo \"DEPLOY_FILES の $f は device/unoq/ の普通のファイルではない\" >&2; exit 1; fi; done < \"$2\"" sh ${CMAKE_SOURCE_DIR} ${UNOQ_DEPLOY_LIST}
   COMMAND ${RSYNC} -a --copy-links --files-from=${UNOQ_DEPLOY_LIST} ${CMAKE_SOURCE_DIR}/device/unoq/ ${UNOQ_HOST}:zaitaku-mealpace-device/
   COMMENT "UNO Q の Linux 側へ配る（${UNOQ_HOST}:zaitaku-mealpace-device/）"
+  VERBATIM)
+
+# 試しの配置（Issue #64、docs/decisions/0054。このブランチだけ）。deploy-unoq と同じ 2 つの検査の後、DEPLOY_FILES から
+# *.service の行を除いた一覧（15 個）を UNO Q の ~/zaitaku-mealpace-trial/ に送る（宛先は固定。ユニットを試しの
+# ディレクトリに置かない）。ビルドのディレクトリはワークツリーの build-unoq-trial:
+#   cmake -S . -B build-unoq-trial -DSKETCH_NAME=unoq_mcu -DPYTHON3=<main の .venv>/bin/python3
+#   cmake --build build-unoq-trial --target deploy-unoq-trial
+add_custom_target(deploy-unoq-trial
+  COMMAND sh -c "if grep -n -E '^/|[.][.]|(^|/)data/' \"$1\"; then echo 'DEPLOY_FILES に配れない行がある（絶対パス、..、data/）' >&2; exit 1; fi" sh ${UNOQ_DEPLOY_LIST}
+  COMMAND sh -c "root=$(realpath -e \"$1\") && d=$(realpath -e \"$1/device/unoq\") && a=$(realpath -e \"$1/analysis\") || exit 1; while IFS= read -r f || [ -n \"$f\" ]; do [ -z \"$f\" ] && continue; p=\"$d/$f\"; r=$(realpath -e \"$p\") || { echo \"DEPLOY_FILES の $f が無い\" >&2; exit 1; }; case \"$(realpath --relative-to=\"$root\" \"$r\")\" in data/*|*/data/*) echo \"DEPLOY_FILES の $f は data/ の中を指す\" >&2; exit 1;; esac; if [ -L \"$p\" ]; then { [ -f \"$r\" ] && { [ \"$(dirname \"$r\")\" = \"$a\" ] || { [ \"$(dirname \"$r\")\" = \"$a/models\" ] && case \"$r\" in *.npz) true;; *) false;; esac; }; }; } || { echo \"DEPLOY_FILES の $f は analysis/ の直下の普通のファイル（または analysis/models/ の直下の .npz）を指すリンクではない\" >&2; exit 1; }; elif ! { [ -f \"$p\" ] && [ \"$(dirname \"$r\")\" = \"$d\" ]; }; then echo \"DEPLOY_FILES の $f は device/unoq/ の普通のファイルではない\" >&2; exit 1; fi; done < \"$2\"" sh ${CMAKE_SOURCE_DIR} ${UNOQ_DEPLOY_LIST}
+  COMMAND sh -c "list=$(grep -v '[.]service$' \"$1\") || { echo 'DEPLOY_FILES から配る行が無い' >&2; exit 1; }; printf '%s\\n' \"$list\" | \"$2\" -a --copy-links --files-from=- \"$3\" \"$4\"" sh ${UNOQ_DEPLOY_LIST} ${RSYNC} ${CMAKE_SOURCE_DIR}/device/unoq/ ${UNOQ_HOST}:zaitaku-mealpace-trial/
+  COMMENT "UNO Q の Linux 側へ試しを配る（${UNOQ_HOST}:zaitaku-mealpace-trial/。*.service を除く）"
   VERBATIM)

@@ -296,16 +296,29 @@ class Detector:
       → model_prob（B = 1。種ごとの正規化・cnn_forward・ensemble_mean）
       → PostStepper（0038 の enter・exit・cap_s・refractory_s。t = k × 0.25）
       → LedStepper（0018）。窓 k は step を呼んだ順の番号。
+
+    試し（Issue #64、docs/decisions/0054）のキーワード専用の引数: hop_s（格子。
+    t = k × hop_s）、mean_n（1 なら平均しない。2・3 なら postprocess.CausalMean で
+    直近 mean_n 窓の確率を平均してから後処理に渡す）、led_hold_ms（緑の保持）。
+    戻り値の prob は平均の前の値。既定の引数では計算の順も値も前と同じ。
     """
 
     def __init__(
-        self, model: dict, cfg: dict | None = None, feat: bool = False
+        self,
+        model: dict,
+        cfg: dict | None = None,
+        feat: bool = False,
+        *,
+        hop_s=HOP_S,
+        mean_n=1,
+        led_hold_ms=led_rule.GREEN_HOLD_MS,
     ):
         self.model = model
         self.cfg = model["cfg"] if cfg is None else cfg
         if self.cfg["kind"] != "cnn" or self.cfg["set"] != CNN_SET:
             raise ValueError("Detector は mfe40 の CNN の構成だけを受けます")
         self.feat = bool(feat)
+        self.hop_s = hop_s
         if self.cfg["post"] == "none":
             self.post = None
         else:
@@ -314,8 +327,10 @@ class Detector:
                 self.cfg["exit"],
                 self.cfg["cap_s"],
                 self.cfg["refractory_s"],
+                hop_s=hop_s,
             )
-        self.led = led_rule.LedStepper()
+        self.mean = None if mean_n == 1 else postprocess.CausalMean(mean_n)
+        self.led = led_rule.LedStepper(hold_ms=led_hold_ms)
         self.k = 0
 
     def features(self, seg16k):
@@ -331,10 +346,11 @@ class Detector:
     def step(self, seg16k, window_t_ms: int):
         M, f = self.features(seg16k)
         p = self.prob(M)
+        q = p if self.mean is None else self.mean.step(p)
         if self.post is None:
-            pos = bool(p >= self.cfg["threshold"])
+            pos = bool(q >= self.cfg["threshold"])
         else:
-            pos = self.post.step(p, True, self.k * HOP_S)
+            pos = self.post.step(q, True, self.k * self.hop_s)
         led = self.led.step(window_t_ms, pos)
         self.k += 1
         return p, int(pos), led, f

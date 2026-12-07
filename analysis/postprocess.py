@@ -20,6 +20,14 @@ post_mask    配列の関数。PostStepper を先頭から回すだけ。cap_s �
              refractory_s が None なら hysteresis とビット一致する。
 ensemble_mean  種ごとの確率（シグモイドの出力）の算術平均。
 装置に配るので、numpy と evaluate のほかは import しない（device/unoq/DEPLOY_FILES）。
+
+試し（Issue #64、docs/decisions/0054。ブランチ trial/hop-100ms だけ）:
+CausalMean   直近 n 窓（1〜3）の確率の因果的な算術平均。起動直後は、そこまでに
+             ある窓だけで平均する。n = 1 なら値をそのまま返す。
+causal_mean  配列の関数。CausalMean を先頭から回すだけ（PC の照合）。
+PostStepper・post_mask・_check_post・_check_grid のキーワード専用の hop_s（既定
+HOP_S = 0.25）。格子の検査と cap_n にだけ使う。不応期は秒のまま。既定の引数での
+結果と文は前と同じ。
 """
 
 from __future__ import annotations
@@ -46,11 +54,11 @@ def threshold(prob, valid, thr: float) -> np.ndarray:
     return (np.asarray(prob) >= thr) & np.asarray(valid, dtype=bool)
 
 
-def _check_grid(t_start_s) -> None:
+def _check_grid(t_start_s, hop_s=HOP_S) -> None:
     t = np.asarray(t_start_s, dtype=np.float64)
-    if len(t) > 1 and np.any(np.abs(np.diff(t) - HOP_S) > GRID_TOL_S):
+    if len(t) > 1 and np.any(np.abs(np.diff(t) - hop_s) > GRID_TOL_S):
         raise ValueError(
-            f"窓の開始時刻が {HOP_S} 秒の等間隔ではありません（格子が崩れた入力）"
+            f"窓の開始時刻が {hop_s} 秒の等間隔ではありません（格子が崩れた入力）"
         )
 
 
@@ -83,16 +91,20 @@ CAP_GRID_S = (1.5, 2.0, 2.5)  # 塊の上限の格子（秒。HOP_S の整数倍
 REFRACTORY_S = 0.5  # 不応期（人の決定 10/14。この長さだけ）
 
 
-def _check_post(enter: float, exit: float, cap_s, refractory_s) -> None:
+def _check_post(
+    enter: float, exit: float, cap_s, refractory_s, hop_s=HOP_S
+) -> None:
     if not 0.0 < exit <= enter <= 1.0:
         raise ValueError(
             f"0 < exit <= enter <= 1 ではありません（enter {enter}, exit {exit}）"
         )
+    if not hop_s > 0:
+        raise ValueError(f"ホップ hop_s は正の秒です: {hop_s}")
     if cap_s is not None:
-        n = cap_s / HOP_S
+        n = cap_s / hop_s
         if not cap_s > 0 or abs(n - round(n)) > 1e-9:
             raise ValueError(
-                f"塊の上限 cap_s は None か {HOP_S} 秒の正の整数倍です: {cap_s}"
+                f"塊の上限 cap_s は None か {hop_s} 秒の正の整数倍です: {cap_s}"
             )
     if refractory_s is not None and refractory_s != REFRACTORY_S:
         raise ValueError(
@@ -113,15 +125,24 @@ class PostStepper:
     4. 塊の上限: 抑えていない塊の最初の窓から round(cap_s / HOP_S) 窓までを
        陽性にし、それより後は陰性（塊の中で陽性に戻らない）。
     出力 = h が真 かつ 塊が抑えられていない かつ 上限の内。
+    hop_s（キーワード専用、既定 HOP_S）は格子の間隔（試し #64 で 0.1）。不応期の
+    式は秒のまま。
     """
 
     def __init__(
-        self, enter: float, exit: float, cap_s=None, refractory_s=None
+        self,
+        enter: float,
+        exit: float,
+        cap_s=None,
+        refractory_s=None,
+        *,
+        hop_s=HOP_S,
     ):
-        _check_post(enter, exit, cap_s, refractory_s)
+        _check_post(enter, exit, cap_s, refractory_s, hop_s)
         self.enter, self.exit = enter, exit
         self.refractory_s = refractory_s
-        self.cap_n = None if cap_s is None else int(round(cap_s / HOP_S))
+        self.hop_s = hop_s
+        self.cap_n = None if cap_s is None else int(round(cap_s / hop_s))
         self.h = False
         self.suppressed = False
         self.count = 0  # 今の h の塊の窓の数
@@ -132,10 +153,10 @@ class PostStepper:
         t = float(t)
         if (
             self.prev_t is not None
-            and abs(t - self.prev_t - HOP_S) > GRID_TOL_S
+            and abs(t - self.prev_t - self.hop_s) > GRID_TOL_S
         ):
             raise ValueError(
-                f"窓の開始時刻が {HOP_S} 秒の等間隔ではありません"
+                f"窓の開始時刻が {self.hop_s} 秒の等間隔ではありません"
                 f"（{self.prev_t} → {t}）"
             )
         self.prev_t = t
@@ -170,21 +191,64 @@ def post_mask(
     exit: float,
     cap_s=None,
     refractory_s=None,
+    *,
+    hop_s=HOP_S,
 ) -> np.ndarray:
     """PostStepper を先頭から回した陽性窓の mask。値の検査は PostStepper と
-    同じ。t_start_s が HOP_S の等間隔でなければ ValueError。"""
-    _check_post(enter, exit, cap_s, refractory_s)
+    同じ。t_start_s が hop_s（既定 HOP_S）の等間隔でなければ ValueError。"""
+    _check_post(enter, exit, cap_s, refractory_s, hop_s)
     prob = np.asarray(prob, dtype=np.float64)
     valid = np.asarray(valid, dtype=bool)
     t = np.asarray(t_start_s, dtype=np.float64)
     if len(prob) != len(valid) or len(prob) != len(t):
         raise ValueError("prob・valid・t_start_s の長さがそろっていません")
-    _check_grid(t)
-    st = PostStepper(enter, exit, cap_s, refractory_s)
+    _check_grid(t, hop_s)
+    st = PostStepper(enter, exit, cap_s, refractory_s, hop_s=hop_s)
     out = np.zeros(len(prob), dtype=bool)
     for k in range(len(prob)):
         out[k] = st.step(prob[k], valid[k], t[k])
     return out
+
+
+# --- 試し（Issue #64、docs/decisions/0054）: 確率の因果的な移動平均 ---
+
+MEAN_N_MAX = 3  # 試しの変種の平均する窓の数の上限（h100m3）
+
+
+class CausalMean:
+    """直近 n 窓（1〜MEAN_N_MAX）の確率の因果的な算術平均。step(p) は、p を
+    足した後の直近 n 個（時刻順）の sum / len を返す。起動直後は、そこまでに
+    ある窓だけで平均する。n = 1 なら float(p) をそのまま返す。
+    （numpy と evaluate のほかを import しないため、collections.deque の代わりに
+    長さ n までのリストで持つ）"""
+
+    def __init__(self, n):
+        if isinstance(n, bool) or not isinstance(n, (int, np.integer)):
+            raise ValueError(f"平均する窓の数 n は整数です: {n!r}")
+        if not 1 <= int(n) <= MEAN_N_MAX:
+            raise ValueError(
+                f"平均する窓の数 n は 1〜{MEAN_N_MAX} です: {n}"
+            )
+        self.n = int(n)
+        self.buf: list = []
+
+    def step(self, p) -> float:
+        p = float(p)
+        if self.n == 1:
+            return p
+        self.buf.append(p)
+        if len(self.buf) > self.n:
+            del self.buf[0]
+        return sum(self.buf) / len(self.buf)
+
+
+def causal_mean(prob, n) -> np.ndarray:
+    """CausalMean を先頭から回した値（float64 の配列）。"""
+    st = CausalMean(n)
+    return np.array(
+        [st.step(p) for p in np.asarray(prob, dtype=np.float64)],
+        dtype=np.float64,
+    )
 
 
 def ensemble_mean(probs) -> np.ndarray:
