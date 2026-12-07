@@ -32,6 +32,18 @@
   標準エラーに始めの変種の行と、処理時間の集計の行（TRIAL_REPORT_S ごとと終わり）を
   出す（集計だけ。窓ごとの値・確率は出さない。0054 決定 3）。H 行の hop_ms は試しの
   値になり、"trial"（変種の名前）・"trial_mean_n"・"trial_led_hold_ms" の鍵が付く。
+  R63 の評価の構成（Issue #63、docs/decisions/0055）:
+      ... detector.py --live [--feat] [--no-rpc] --variant h100m3 \
+      --model m4-t4mm-4.npz --expect-config '<R63-CONFIG>' --expect-sha256 <sha256>
+      照合用: ... detector.py --replay --no-rpc [--feat] --variant h100m3 ...
+  変種は VARIANTS の 1 つ（h100m3: ホップ 100 ms、直近 3 窓の平均、緑の保持 1900 ms。
+  値は trial_params と同じ）。--variant は --standalone の無い --live（tools/record.py
+  --candidate r63 の経路）と --replay --no-rpc だけで受け、--trial・--standalone・
+  --selftest・ほかの重みとは併用しない。--expect-config・--expect-sha256 が R63 の値で
+  なければ始めない（--trial と同じ）。試しの集計（TrialStats）は使わず、行と標準エラー
+  は既定の経路と同じ形。出力のキューの上限は VARIANT_STALL_WINDOWS（20 窓 = 2 秒分）。
+  H 行の hop_ms は 100 になり、"variant"・"mean_n"・"led_hold_ms" の鍵が付く。
+  --variant が無ければ前と同じ（鍵も無い）。
 
 手順: 照合（features_np_ref.npz との差 1e-5、im2col の新旧の差 1e-6）→ 重み
 （--model。既定 m4-0038.npz）の sha256 と構成の照合（違えば消灯のまま 2 で終わる）→ 試しの推論
@@ -147,6 +159,9 @@ TRIAL_CONFIG = (
 TRIAL_SHA256 = "f4483423636ddeef00159e97245208e9ed6c454b41e27805171cce375a9d0a35"
 TRIAL_REPORT_S = 60  # 集計の行の間隔（秒）
 TRIAL_LED_SPAN_MS = 2000  # 0018 の保持 2.0 秒
+# R63 の評価の構成（Issue #63、docs/decisions/0055）。閉じた集合。値は trial_params
+VARIANTS = ("h100m3",)
+VARIANT_STALL_WINDOWS = 20  # 2 秒分（ホップ 100 ms）
 
 
 class StdoutStall(Exception):
@@ -200,8 +215,8 @@ def emit(kind, *fields):
 class Output:
     """有限のキューと writer のスレッド。put は待たない。"""
 
-    def __init__(self, lines_per_window, stdout=None):
-        self.limit = STALL_WINDOWS * lines_per_window
+    def __init__(self, lines_per_window, stdout=None, stall_windows=STALL_WINDOWS):
+        self.limit = stall_windows * lines_per_window
         self.q = queue.Queue(maxsize=self.limit + 8)
         self.failed = False
         self.qmax = 0
@@ -695,15 +710,22 @@ def trial_params(variant):
     }
 
 
-def header(model_sha, a, model, trial=None):
-    """trial（trial_params の戻り値）は試しのときだけ。無ければ前と同じ。"""
+def header(model_sha, a, model, trial=None, variant=None):
+    """trial（trial_params の戻り値）は試しのときだけ、variant（同じ形）は
+    --variant のときだけ。どちらも無ければ前と同じ。"""
     h = {
         "fw": FW,
         "m4_config": model["config"],
         "model_sha256": model_sha,
         "code_sha256": code_sha256(),
         "window_ms": WINDOW_MS,
-        "hop_ms": HOP_MS if trial is None else trial["hop_ms"],
+        "hop_ms": (
+            trial["hop_ms"]
+            if trial is not None
+            else variant["hop_ms"]
+            if variant is not None
+            else HOP_MS
+        ),
         "input": "live" if a.live else "replay",
         "device": a.device if a.live else "stdin",
         "rpc": not a.no_rpc,
@@ -726,6 +748,11 @@ def header(model_sha, a, model, trial=None):
         h["trial"] = trial["variant"]
         h["trial_mean_n"] = trial["mean_n"]
         h["trial_led_hold_ms"] = trial["led_hold_ms"]
+    if variant is not None:
+        # R63 の評価の構成（0055）。鍵の名前は tools/record.py の variant_error が照らす
+        h["variant"] = variant["variant"]
+        h["mean_n"] = variant["mean_n"]
+        h["led_hold_ms"] = variant["led_hold_ms"]
     return h
 
 
@@ -770,6 +797,13 @@ def parse_args(argv):
         default=None,
         help=argparse.SUPPRESS,
     )
+    # R63 の評価の構成（Issue #63、0055）。--trial と同じく help には出さない
+    ap.add_argument(
+        "--variant",
+        choices=VARIANTS,
+        default=None,
+        help=argparse.SUPPRESS,
+    )
     a = ap.parse_args(argv)
     if a.device is not None and not a.live:
         ap.error("--device は --live のときだけ")
@@ -792,6 +826,19 @@ def parse_args(argv):
             ap.error("--trial では --feat を使わない（#64、0054）")
         if a.model != TRIAL_MODEL:
             ap.error(f"--trial では --model {TRIAL_MODEL} を付ける（#64、0054）")
+    if a.variant is not None:
+        if a.trial is not None:
+            ap.error("--variant と --trial は併用しない（#63、0055）")
+        if not (
+            (a.live and not a.standalone)
+            or (a.replay and a.no_rpc and not a.standalone)
+        ):
+            ap.error(
+                "--variant は --standalone の無い --live か --replay --no-rpc の"
+                "ときだけ（#63、0055）"
+            )
+        if a.model != TRIAL_MODEL:
+            ap.error(f"--variant では --model {TRIAL_MODEL} を付ける（#63、0055）")
     if a.live and a.device is None:
         a.device = audio_in.DEFAULT_DEVICE
     return a
@@ -824,6 +871,15 @@ def main(
         # 照合は下の verify が受け持つ
         _log(
             "試し（--trial）の --expect-config・--expect-sha256 が R63 の構成・重み"
+            "（0053）と違うので始めない（消灯のまま）"
+        )
+        return EXIT_MISMATCH
+    if a.variant is not None and (
+        a.expect_config != TRIAL_CONFIG or a.expect_sha256 != TRIAL_SHA256
+    ):
+        # R63 の評価の構成は R63 の構成と重みだけ（0055）。照合は下の verify
+        _log(
+            "--variant の --expect-config・--expect-sha256 が R63 の構成・重み"
             "（0053）と違うので始めない（消灯のまま）"
         )
         return EXIT_MISMATCH
@@ -863,15 +919,17 @@ def main(
         return EXIT_MISMATCH
     model_sha = m4_infer.sha256_file(model_path)
     trial = None if a.trial is None else trial_params(a.trial)
-    if trial is None:
+    variant = None if a.variant is None else trial_params(a.variant)
+    grid = trial if trial is not None else variant  # 既定でないホップ（無ければ None）
+    if grid is None:
         det = m4_infer.Detector(model, feat=a.feat)
     else:
         det = m4_infer.Detector(
             model,
             feat=a.feat,
-            hop_s=trial["hop_ms"] / 1000,
-            mean_n=trial["mean_n"],
-            led_hold_ms=trial["led_hold_ms"],
+            hop_s=grid["hop_ms"] / 1000,
+            mean_n=grid["mean_n"],
+            led_hold_ms=grid["led_hold_ms"],
         )
     # 試しの推論（測らない。最初の窓の遅れを避ける。状態は進めない）
     zeros = np.zeros(WINDOW, dtype=np.float32)
@@ -881,7 +939,7 @@ def main(
     if stdin_fd is None:
         stdin_fd = sys.stdin.buffer.fileno()
     # スレッド数は writer のスレッドを起こす前に数える（BLAS のスレッドの確かめ）
-    head = header(model_sha, a, model, trial)
+    head = header(model_sha, a, model, trial, variant)
     stats = None
     if trial is not None:
         mean = (
@@ -901,6 +959,12 @@ def main(
         _log(
             "単独モードで始める（標準出力に行を出さない。code_sha256 先頭 12 桁 "
             f"{head['code_sha256'][:12]}）"
+        )
+    elif variant is not None:
+        out = Output(
+            3 if a.feat else 2,
+            stdout=stdout,
+            stall_windows=VARIANT_STALL_WINDOWS,
         )
     else:
         out = Output(3 if a.feat else 2, stdout=stdout)
@@ -930,7 +994,7 @@ def main(
         else:
             src = audio_in.ReplayInput(stdin_fd)
         send = rpc.set if rpc is not None else (lambda led: None)
-        if trial is None:
+        if grid is None:
             pipe = Pipeline(det, out, send, a.live, t0_ns)
         else:
             pipe = Pipeline(
@@ -939,8 +1003,8 @@ def main(
                 send,
                 a.live,
                 t0_ns,
-                hop16=16 * trial["hop_ms"],
-                hop_ms=trial["hop_ms"],
+                hop16=16 * grid["hop_ms"],
+                hop_ms=grid["hop_ms"],
                 stats=stats,
             )
         # 標準入力を見るのは record.py から起動したライブだけ（単独モードの

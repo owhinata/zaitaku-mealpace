@@ -4,8 +4,11 @@
 
 使い方（リポジトリの root から）:
   .venv/bin/python tools/unoq_replay_check.py data/raw/<学習用 meal> [--host H] [--feat] [--candidate r63]
-  --candidate r63（Issue #63、docs/decisions/0053）: 検出器に --model m4-t4mm-4.npz と
-  R63-CONFIG・R63-MODEL の値を渡し、PC も同じ重みで計算し直す。
+  --candidate r63（Issue #63、docs/decisions/0053・0055）: 検出器に --model m4-t4mm-4.npz・
+  --variant h100m3 と R63-CONFIG・R63-MODEL の値を渡し、PC も同じ重みと 0053 の
+  R63-POST（ホップ 100 ms、直近 3 窓の因果的な平均、緑の保持 1900 ms）で計算し直す
+  （tools/trial_hop.py の recompute と同じ: causal_mean → post_mask(hop_s=) →
+  LedStepper(hold_ms=)）。prob は平均の前の値（装置の D 行と同じ）で比べる。
 
 対象は docs/decisions/0037 の M4-TRAIN にある学習用 meal（fw = pc-throat）だけ。
 それ以外の名前は、フォルダの中を開く前に止まる（評価側を開かない）。
@@ -53,26 +56,39 @@ def modules():
     }
 
 
-def device_windows(n_in: int) -> int:
+def device_windows(n_in: int, hop16: int = HOP16) -> int:
     """48 kHz の n_in フレームから装置が作れる窓の数。窓 k は 16 kHz の
-    [4000 k, 4000 k + 16000) で、その最後のサンプルには入力 3 × (4000 k +
-    15999) + 30 までが要る（features_np.Decimate3 の遅れ）。"""
+    [hop16 k, hop16 k + 16000) で（既定 hop16 = 4000、候補 r63 は 1600）、その最後の
+    サンプルには入力 3 × (hop16 k + 15999) + 30 までが要る（features_np.Decimate3 の
+    遅れ）。"""
     last = n_in - 1 - HALF
     if last < 0:
         return 0
     n16 = last // DECIM + 1  # 装置が出せる 16 kHz のサンプル数
     if n16 < WINDOW:
         return 0
-    return (n16 - WINDOW) // HOP16 + 1
+    return (n16 - WINDOW) // hop16 + 1
 
 
-def recompute(wav: np.ndarray, model: dict, feat: bool = False) -> dict:
-    """PC の再計算。wav は int16 の (N, 2)。窓の格子は装置と同じ（anchor 0）。"""
+def recompute(
+    wav: np.ndarray,
+    model: dict,
+    feat: bool = False,
+    hop_ms: int = 250,
+    mean_n: int = 1,
+    led_hold_ms: int | None = None,
+) -> dict:
+    """PC の再計算。wav は int16 の (N, 2)。窓の格子は装置と同じ（anchor 0）。
+    既定（ホップ 250 ms、平均なし、保持は led_rule の既定）は M4 の計算のまま。
+    mean_n > 1 なら post_mask の前に postprocess.causal_mean（戻り値の prob は平均の前）。
+    led_hold_ms を与えれば LedStepper(hold_ms=) を窓ごとに回す。"""
     m = modules()
+    hop16 = 16 * hop_ms
+    hop_s = hop_ms / 1000
     x16 = m["throat_check"].to_analysis({"fs": 48000, "wav": wav})
     x = (x16 / 32768.0).astype(np.float32)
-    n = device_windows(len(wav))
-    segs = [x[HOP16 * k : HOP16 * k + WINDOW] for k in range(n)]
+    n = device_windows(len(wav), hop16)
+    segs = [x[hop16 * k : hop16 * k + WINDOW] for k in range(n)]
     M = (
         np.stack([m["features_v2"].mfe_one(s) for s in segs])
         if n
@@ -80,20 +96,26 @@ def recompute(wav: np.ndarray, model: dict, feat: bool = False) -> dict:
     )
     prob = m["m4_infer"].model_prob(model, M) if n else np.zeros(0)
     cfg = model["cfg"]
-    w = [250 * k for k in range(n)]
+    w = [hop_ms * k for k in range(n)]
     if n:
+        q = m["postprocess"].causal_mean(prob, mean_n) if mean_n > 1 else prob
         pos = m["postprocess"].post_mask(
-            prob,
+            q,
             np.ones(n, bool),
-            0.25 * np.arange(n),
+            hop_s * np.arange(n),
             cfg["enter"],
             cfg["exit"],
             cfg["cap_s"],
             cfg["refractory_s"],
+            hop_s=hop_s,
         )
     else:
         pos = np.zeros(0, bool)
-    led = m["led_rule"].led_states(w, pos.astype(int))
+    if led_hold_ms is None:
+        led = m["led_rule"].led_states(w, pos.astype(int))
+    else:
+        st = m["led_rule"].LedStepper(hold_ms=led_hold_ms)
+        led = [st.step(wi, int(pi)) for wi, pi in zip(w, pos)]
     out = {
         "window_t_ms": w,
         "prob": prob,
@@ -107,6 +129,18 @@ def recompute(wav: np.ndarray, model: dict, feat: bool = False) -> dict:
             else np.zeros((0, 82))
         )
     return out
+
+
+def post_args(exp: dict) -> dict:
+    """recompute のホップ・平均・保持の引数。候補 r63 は record.expected_unoq が
+    入れた R63-POST の値、既定（M4）は空（recompute の既定のまま）。"""
+    if exp.get("variant") is None:
+        return {}
+    return {
+        "hop_ms": exp["hop_ms"],
+        "mean_n": exp["mean_n"],
+        "led_hold_ms": exp["led_hold_ms"],
+    }
 
 
 def collect(lines) -> dict:
@@ -311,12 +345,14 @@ def main(argv=None) -> int:
     dev = collect(out.decode("utf-8", "replace").splitlines())
     del out
     h = dev["H"] or {}
-    if record.header_error(h, exp, a.feat, True, input_kind="replay"):
+    if record.header_error(
+        h, exp, a.feat, True, input_kind="replay"
+    ) or record.variant_error(h, exp):
         print("H 行が期待と違います（deploy-unoq してから）")
         return 1
     wav = m["throat_check"].load_session(a.session)["wav"]
     model = m["m4_infer"].load_model(record.REPO_DIR / exp["model"]["path"])
-    pc = recompute(wav, model, a.feat)
+    pc = recompute(wav, model, a.feat, **post_args(exp))
     del wav
     res = compare(dev, pc, a.feat)
     for ln in format_result(res, elapsed):

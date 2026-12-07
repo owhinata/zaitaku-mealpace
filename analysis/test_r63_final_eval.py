@@ -34,6 +34,7 @@ NOW = tm4.NOW
 NAME = "20261208-190000_self_meal"
 WATER = "20261206-210000_self_water"  # plan のステップ 6 の water（候補の装置のセッション）
 EVAL_FROM, EVAL_TO = "20261208", "20261210"
+EVAL_FROM_TIME = "18:40"  # 期間の始まりの時刻（docs/decisions/0055 の 6。合成の値）
 # 0053 の R63-EVAL-PROC の値（コードから作らずに書く。0041 の M4-EVAL-PROC と同じ中身）
 PROC_VALUE = (
     "range=o-start windows=start>=o-start device-agree=poststepper,ledstepper"
@@ -51,6 +52,7 @@ def filled(**over):
     """評価側の定数を埋めた後の値（0053 の 3 行を埋めたときの形）。"""
     v = dict(
         R63_EVAL_FROM=EVAL_FROM,
+        R63_EVAL_FROM_TIME=EVAL_FROM_TIME,
         R63_EVAL_TO=EVAL_TO,
         R63_EXPECTED_EVAL=(NAME,),
         R63_EVAL_PROC=PROC_VALUE,
@@ -239,14 +241,14 @@ class R1PreflightTest(Case):
         # 評価側の 3 行が仮の文、定数が None の状態（ステップ 7 の前の実物）
         pend = [(fixed_eval, "R63_MODEL", self.model_value)] + [
             (fixed_eval, k, None)
-            for k in ("R63_EVAL_FROM", "R63_EVAL_TO", "R63_EXPECTED_EVAL", "R63_EVAL_PROC")
+            for k in ("R63_EVAL_FROM", "R63_EVAL_FROM_TIME", "R63_EVAL_TO", "R63_EXPECTED_EVAL", "R63_EVAL_PROC")
         ]
         self.write_decisions(self.repo, d53=self.d53_text(pend))
         err = self.check_stop("未定", const=pend)
-        for k in ("R63_EVAL_FROM", "R63_EVAL_TO", "R63_EXPECTED_EVAL", "R63_EVAL_PROC"):
+        for k in ("R63_EVAL_FROM", "R63_EVAL_FROM_TIME", "R63_EVAL_TO", "R63_EXPECTED_EVAL", "R63_EVAL_PROC"):
             self.assertIn(k, err)
         # 1 つだけ未定でも止まる
-        for k in ("R63_EVAL_FROM", "R63_EVAL_TO", "R63_EXPECTED_EVAL", "R63_EVAL_PROC"):
+        for k in ("R63_EVAL_FROM", "R63_EVAL_FROM_TIME", "R63_EVAL_TO", "R63_EXPECTED_EVAL", "R63_EVAL_PROC"):
             with self.subTest(k):
                 c = self.const + [(fixed_eval, k, None)]
                 self.write_decisions(self.repo, d53=self.d53_text(c))
@@ -610,8 +612,12 @@ class R7ConstantsTest(unittest.TestCase):
         self.assertEqual(tm4.PROC_LINE, "M4-EVAL-PROC: " + PROC_VALUE)
 
     def test_real_constants_are_pending(self):
-        # 期間と採点の手順は埋めた（ステップ 7）。評価側の名前は採否の後（ステップ 8）
-        self.assertEqual(fixed_eval.r63_eval_pending(), ["R63_EXPECTED_EVAL"])
+        # 採点の手順は埋めた（ステップ 7）。期間は 0055 の 6 で仮の文に戻した（日と時刻は
+        # 着けた water の後にメインが埋める）。評価側の名前は採否の後（ステップ 8）
+        self.assertEqual(
+            fixed_eval.r63_eval_pending(),
+            ["R63_EVAL_FROM", "R63_EVAL_FROM_TIME", "R63_EXPECTED_EVAL"],
+        )
         with self.assertRaises(SystemExit) as cm:
             fixed_eval.assert_r63_eval([NAME])
         self.assertIn("未定", str(cm.exception))
@@ -624,7 +630,7 @@ class R7ConstantsTest(unittest.TestCase):
         self.assertEqual(
             lines[-3:],
             [
-                "R63-EVAL-WINDOW: from=2026-12-08 to=2026-12-10",
+                "R63-EVAL-WINDOW: from=2026-12-08T18:40+09:00 to=2026-12-10",
                 f"R63-EVAL: {NAME}",
                 f"R63-EVAL-PROC: {PROC_VALUE}",
             ],

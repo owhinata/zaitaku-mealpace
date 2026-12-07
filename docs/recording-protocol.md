@@ -481,30 +481,42 @@ M1 の「捨てる」（そのまま）:
 
 ## R63 の評価用 `meal`（候補 `m4-t4mm-4`。#63）
 
-対象は `self` のみ、R63 の候補（`t4mm`、`m4-t4mm-4.npz`）の新しい評価側の `meal`（#63）。決定は docs/decisions/0053 の 6（plan #63 の 7.1・7.2）。
+対象は `self` のみ、R63 の候補（`t4mm`、`m4-t4mm-4.npz`）の新しい評価側の `meal`（#63）。決定は docs/decisions/0053 の 6（plan #63 の 7.1・7.2）と、
+それを改めた docs/decisions/0055（装置はホップ 100 ms＋直近 3 窓の確率の平均 `h100m3`、緑の保持 1900 ms。期間の始まりは時刻。0055 の 5.1・6・8）。
 上の「M4 の `meal`（咽喉マイク）」の評価用 `meal`（装置の経路、0037 の 4・5）を候補に読み替えたもので、この節には違いだけを書く。
 `docs/evaluation.md` の定義と合格線はこの節でも変えていない。LED の表示は嚥下の目安で、判定ではない。
 
-### 本数と窓
+### 本数と期間
 
-- **`meal` 1 本（1 収集日）**。窓は 0053 の `R63-EVAL-WINDOW`（初日 = その行を書いたコミットの翌日、終わり = 2026-12-10）。
-- 窓の中で**最初に録って採用になった 1 本**を評価側にする（順で決め、数字で選ばない）。捨てた録音の後は、次に録った録音が評価側の候補になる。
-- 採用の後は、窓の中で候補の `meal` を録らない。窓の間に R63 の学習用の録音（AudioStudio を含む）を録らない。
-- 窓の中で採用が 1 本も無ければ、採点せず人に戻す（延ばさない）。
+- **`meal` 1 本（1 収集日）**。期間は 0053 の `R63-EVAL-WINDOW`（`from=2026-12-07T<HH:MM>+09:00 to=2026-12-10`。0055 の 6）。始まり `from` は分までの時刻（+09:00）で、
+  メインが着けた `water` の確かめ（0055 の 7.4）の後に、行を入れるコミットの予定より 10 分以上後の時刻にして 0053 に書く。それまで行は仮の文
+  「（0055 で追記）」で、その間は評価の `meal` を録らない。12/8 からの元の期間の行は使わない。
+- **録音を始めるのは、メインが「期間の行のコミットと、コミットの時刻の確かめ（committer の時刻 < `from`）が済んだ」と人に伝えた後**（0055 の D9）。
+- `from` の規則: セッションの始まり（フォルダ名の `YYYYMMDD-HHMMSS`、PC の現地時刻 +09:00）が `from` 以上で、その日が `to`（2026-12-10）以下の `meal` だけが
+  評価側の候補になる。`from` より前に始めた `meal` は、同じ日でも候補にしない（0055 の 5.1 の 10）。
+- 期間の中で、`from` 以降に始めて**最初に採用になった 1 本**を評価側にする（順で決め、数字で選ばない）。捨てた録音の後は、次に録った録音が評価側の候補になる。
+- 採用の後は、期間の中で候補の `meal` を録らない。期間の間に R63 の学習用の録音（AudioStudio を含む）を録らない。
+- 期間の中で採用が 1 本も無ければ、採点せず人に戻す（延ばさない）。そのときは「試用で良好、評価はこれから」とする（0053 の 6.1、0055 の 6）。
 - 評価側が 1 本なのは `docs/evaluation.md` 21 行目「評価には 3 セッション以上を使う」からの記録した逸脱（0053 の 6.1）。
 
 ### 記録の前
 
-1. 窓の前日まで: 候補の重み（`m4-t4mm-4.npz`）を含む配布（`cmake --build build-unoq --target deploy-unoq`）の後に、`record.py --unoq-detector --candidate r63` の
-   照合（H 行の `code_sha256`・構成・重みの sha256）が通ること（plan #63 のステップ 6）。窓の間に配るファイルを変えない（変えたら、それより前の録音は R63 の評価に使わない）。
-2. UNO Q とアダプタを食卓に置く。`arecord`・AudioStudio の `audio_stream.py` を動かしていないこと（どれも同じ `flock` の下で動くので、ロックが取れなければ
+1. 期間の行のコミットより前に、0055 の 7（ステップ A の確かめ。コマンドはメイン、着けるのは人）が済んでいること: 配布（`cmake --build build-unoq --target deploy-unoq`。
+   service は止めたまま）、selftest（既定と候補の両方）、再生の照合（`tools/unoq_replay_check.py <学習側の meal> --feat --candidate r63`）、着けた `water` 30 分
+   （`record.py --unoq-detector --candidate r63 --feat --no-rpc --cond water --duration 1800`）が 0055 の 7.4 の線に当たらないこと。`record.py --candidate r63` は
+   H 行の `code_sha256`・構成・重みの sha256 と、後処理の `variant`・`hop_ms`（100）・`mean_n`・`led_hold_ms` を照らし、違えば始めない。
+   期間の間に配るファイルを変えない（変えたら、それより前の録音は R63 の評価に使わない）。
+2. 録音の直前に、メインが PC の時計を見て log に書く（`date +%z` が `+0900`、`timedatectl` の「System clock synchronized: yes」と現在時刻。0055 の 7.5）。
+   同期していないときは、その期間を使わず人に戻す。
+3. UNO Q とアダプタを食卓に置く。`arecord`・AudioStudio の `audio_stream.py` を動かしていないこと（どれも同じ `flock` の下で動くので、ロックが取れなければ
    検出器は始まらない）。
 
 ### 記録の実行
 
 1. 装着（位置・側・バンドは M4 のまま）→ リポジトリのルートで端末から直接:
    `.venv/bin/python tools/record.py --unoq-detector --candidate r63 --feat --no-rpc --position lateral-below-cricoid --band sh12jk-strap --cond meal --duration 1800`
-   （構成と重みは 0053 の `R63-CONFIG`・`R63-MODEL`、検出器に `--model m4-t4mm-4.npz` が渡る。`meta.json` に `candidate: "r63"`。叩きはしない）。
+   （構成と重みは 0053 の `R63-CONFIG`・`R63-MODEL`、後処理は `R63-POST`。検出器に `--model m4-t4mm-4.npz --variant h100m3` が渡る。`meta.json` に
+   `candidate: "r63"`・`hop_ms: 100`・`variant`・`mean_n`・`led_hold_ms`。叩きはしない）。
 2. 起動の直後に `record.py` が消灯を送るので、**マトリクスが消えていることを人が目で確かめてから** Enter を押す（以後はマトリクスを見ない）。
 3. 窓が届き始めてから `o start`、会話ありはその後に `o conv`（0037 の 5「区切り」）。`o start` の後、最初のマーカーまで 5 秒以上あける。
 4. 食べる。`s` は 0023 のとおり、食べ物・飲み物を意識して飲み込んだときに押す（打ち忘れ・打ち遅れでは捨てない）。ほかのマーカーは M4 の評価用と同じ（`s`・`c`・`t`・`o`）。
@@ -514,12 +526,19 @@ M1 の「捨てる」（そのまま）:
 ### 記録の直後（採否は人。数字を見る前に決める）
 
 1. ほかの出力を見る前に、`s` の打ち忘れ・打ち遅れの体感を「ほぼ無し / 数回 / 多い」で控える（0023）。
-2. `.venv/bin/python tools/unoq_session_check.py data/raw/<セッション> --candidate r63`（時刻の列だけを読む。条件 7 を 0053 の `R63-CONFIG`・`R63-MODEL` と
-   `meta.json` の `candidate` で照らす）。`positive`・`prob`・`led`・FEAT の値を見ない。
-3. 捨てる条件: 0037 の 5 の「捨てる条件（評価用 `meal`、装置）」1〜9 のまま。7 は「`fw` が `unoq-detector` でない、構成と重みが `R63-CONFIG`・`R63-MODEL`
-   と違う、`candidate` が `r63` でない、FEAT が無効」と読み替える。捨てるものはフォルダごと消す。
+2. `.venv/bin/python tools/unoq_session_check.py data/raw/<セッション> --candidate r63`（時刻の列だけを読む。条件 1 の飛びはホップ 100 ms で数える。条件 7 を
+   0053 の `R63-CONFIG`・`R63-MODEL`・`R63-POST` と `meta.json` の `candidate`、`meta.json` と H 行の `hop_ms`・`variant`・`mean_n`・`led_hold_ms` で照らす。
+   条件 10 は期間）。`positive`・`prob`・`led`・FEAT の値を見ない。
+3. 捨てる条件: 0037 の 5 の「捨てる条件（評価用 `meal`、装置）」1〜9 を 0055 の 5.1 で読んだもの、と 10。
+   - 1 の飛びはホップ 100 ms の 1.5 倍で数える（割合は時間の割合）。3 の隣との差 1000 ms、4 の `delay_meas` の最大 1000 ms と時計の許す幅 250 ms は ms のまま。
+   - 7 は「`fw` が `unoq-detector` でない、構成と重みが `R63-CONFIG`・`R63-MODEL` と違う、`candidate` が `r63` でない、`hop_ms` が 100・`variant` が `h100m3`・
+     `mean_n` が 3・`led_hold_ms` が 1900 でない（`meta.json` と H 行）、FEAT が無効」と読み替える。
+   - 10（評価の `meal` だけ）: セッションの始まり（フォルダ名、+09:00）が `from` より前、または日が `to` より後。期間が未定なら当たる。`meal` でないセッション
+     （着けた `water` など）には当てない（道具は「当てない」と出す）。
+   - 捨てるものはフォルダごと消す。
 4. 採用なら、メインが 0053 の `R63-EVAL` の行と `analysis/fixed_eval.py` の `R63_EXPECTED_EVAL` に名前を入れてコミットする（採点の前）。
 5. log の集計表は M4 の評価用と同じ列（「#63 R63 の評価用 `meal`」の節）。陽性の数・`prob`・FEAT の値は書かない（採点の前）。
+6. service（`zaitaku-detector.service`）を起動し直すのは評価の `meal` の後（`record.py` は service が動いていれば始めない。0055 の 7.7）。
 
 ### 採点（1 回だけ）
 

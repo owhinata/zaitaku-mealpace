@@ -86,6 +86,10 @@ unoq-detector。docs/data-schema.md）。音声は UNO Q からも PC にも出�
 --candidate r63（Issue #63、docs/decisions/0053）: 構成と重みを fixed_eval の
 R63_CONFIG・R63_MODEL にし、検出器に --model m4-t4mm-4.npz を渡す。H 行の照合も
 その値で行い、meta.json に candidate を書く。省けば M4（0038）のまま。
+後処理は 0053 の R63-POST（docs/decisions/0055）: 検出器に --variant h100m3 を渡し、
+H 行の variant・hop_ms（100）・mean_n・led_hold_ms を照らし（variant_error）、
+meta.json の hop_ms を 100 にして variant・mean_n・led_hold_ms を書く。取りこぼしの
+推定もホップ 100 ms で数える。
 
 構成 B（--throat sh12jk-nz210c-a2dp-unoq、Issue #38、docs/decisions/0030）: 子は
 ssh 越しの `pw-record`（UNO Q の PipeWire の bluez_input のノードから標準出力へ。
@@ -1961,6 +1965,9 @@ UNOQ_HEARTBEAT_BYTE = b"\n"
 # --candidate の値（plan #63 の 5 節）。r63 = docs/decisions/0053 の R63-CONFIG・
 # R63-MODEL（m4-t4mm-4.npz）。省けば M4（0038）のまま
 UNOQ_CANDIDATES = ("r63",)
+# 候補の装置の後処理（docs/decisions/0055）。expected_unoq("r63") が R63-POST から
+# 入れ、H 行と meta.json に同じ鍵で残る（既定（M4）にはどれも無い）
+UNOQ_VARIANT_KEYS = ("variant", "hop_ms", "mean_n", "led_hold_ms")
 
 
 def analysis_modules():
@@ -2020,7 +2027,18 @@ def expected_unoq(candidate: str | None = None) -> dict:
             raise SystemExit(f"{name} が device/unoq/DEPLOY_FILES にありません")
         out["candidate"] = candidate
         out["model_name"] = name
+    if candidate == "r63":
+        # 装置の後処理の構成（0053 の R63-POST、docs/decisions/0055）。既定（M4）には
+        # 足さない（ホップ 250 ms、平均なし、保持は led_rule の既定）
+        post = fixed_eval.r63_post()
+        for k in UNOQ_VARIANT_KEYS:
+            out[k] = post[k]
     return out
+
+
+def expected_hop_ms(exp: dict) -> int:
+    """期待のホップ（ms）。候補の r63 は R63-POST の hop_ms、既定は UNOQ_HOP_MS。"""
+    return exp.get("hop_ms", UNOQ_HOP_MS)
 
 
 def expected_source(exp: dict) -> tuple[str, str]:
@@ -2050,6 +2068,9 @@ def detector_args(device, feat, no_rpc, exp, mode="--live") -> list[str]:
         # 候補（--candidate）のときだけ。既定（M4）では渡さない（検出器の既定は
         # m4-0038.npz）
         out += ["--model", exp["model_name"]]
+    if exp.get("variant"):
+        # 候補 r63 のときだけ（docs/decisions/0055。ホップ 100 ms＋直近 3 窓の平均）
+        out += ["--variant", exp["variant"]]
     return out + [
         "--expect-config",
         exp["m4_config"],
@@ -2449,14 +2470,15 @@ def _med_max(values) -> dict | None:
     return {"median": round(statistics.median(v), 3), "max": round(max(v), 3)}
 
 
-def window_loss(w: list[int]) -> tuple[int, float]:
-    """(取りこぼした窓の数の推定, 割合)。window_t_ms の飛び（250 ms の 1.5 倍
-    以上）から（check_session.analyze と同じ数え方）。"""
+def window_loss(w: list[int], hop_ms: int = UNOQ_HOP_MS) -> tuple[int, float]:
+    """(取りこぼした窓の数の推定, 割合)。window_t_ms の飛び（ホップ（既定
+    250 ms、候補 r63 は 100 ms）の 1.5 倍以上）から（check_session.analyze と同じ
+    数え方）。"""
     lost = 0
     for a, b in zip(w, w[1:]):
         d = b - a
-        if d >= 1.5 * UNOQ_HOP_MS:
-            lost += round(d / UNOQ_HOP_MS) - 1
+        if d >= 1.5 * hop_ms:
+            lost += round(d / hop_ms) - 1
     n = len(w)
     return lost, (lost / (n + lost) if n + lost else 0.0)
 
@@ -2758,6 +2780,24 @@ def header_error(
     return None
 
 
+def variant_error(h: dict, exp: dict) -> str | None:
+    """H 行の後処理の構成（docs/decisions/0055）の照合。header_error の後に呼ぶ。
+    exp に variant があれば H 行の variant・hop_ms・mean_n・led_hold_ms が同じこと、
+    無ければ（既定の M4）H 行に variant・mean_n・led_hold_ms が無いこと。"""
+    if exp.get("variant") is not None:
+        bad = [k for k in UNOQ_VARIANT_KEYS if h.get(k) != exp.get(k)]
+        if bad:
+            return (
+                f"H の {'・'.join(bad)} が fixed_eval.R63_POST（0053 の R63-POST）と違います"
+                "（deploy-unoq してから）"
+            )
+        return None
+    extra = [k for k in ("variant", "mean_n", "led_hold_ms") if k in h]
+    if extra:
+        return f"--candidate r63 ではないのに H に {'・'.join(extra)} があります"
+    return None
+
+
 def run_unoq(a, port_explicit: bool) -> None:
     """--unoq-detector の記録（plan #47 の 7 節）。異常は sys.exit で終わる。"""
     if os.name == "nt":
@@ -2772,6 +2812,11 @@ def run_unoq(a, port_explicit: bool) -> None:
         print(
             f"候補 {candidate}: 構成と重みを {expected_source(exp)[0]}・"
             f"{exp['model_name']} にして検出器を起動する"
+            + (
+                f"（--variant {exp['variant']}、ホップ {exp['hop_ms']} ms）"
+                if exp.get("variant")
+                else ""
+            )
         )
     # service_error は busy_error より前（ユニットの子を「記録の経路」と出す前に）
     for check in (asoundrc_error, service_error, busy_error, swap_error):
@@ -2825,7 +2870,11 @@ def run_unoq(a, port_explicit: bool) -> None:
         if st["head"] is None and not why:
             why = "検出器が H 行の前に終わりました"
         if st["head"] is not None:
-            why = header_error(st["head"][0], exp, a.feat, a.no_rpc) or ""
+            why = (
+                header_error(st["head"][0], exp, a.feat, a.no_rpc)
+                or variant_error(st["head"][0], exp)
+                or ""
+            )
     except KeyboardInterrupt:
         why = "H 行を待つ間に中断しました"
     if why:
@@ -2962,12 +3011,12 @@ def finish_unoq(
     e2e = [t - (w + UNOQ_WINDOW_MS) for w, t, _ in rows]
     proc = [p / 1000.0 for p, _, _, _ in st["timing"]]
     lat = [x / 1000.0 for _, x, _, _ in st["timing"]]
-    lost, loss_rate = window_loss([w for w, _, _ in rows])
+    lost, loss_rate = window_loss([w for w, _, _ in rows], expected_hop_ms(exp))
     shift = max((m - offset for m in st["marks"]), default=0)
     end = st["end"] or {}
     extra = {
         "window_ms": UNOQ_WINDOW_MS,
-        "hop_ms": UNOQ_HOP_MS,
+        "hop_ms": expected_hop_ms(exp),
         "m4_config": exp["m4_config"],
         "model": dict(exp["model"]),
         "unoq_detector": {"header": head, "end": st["end"]},
@@ -3005,6 +3054,10 @@ def finish_unoq(
     if exp.get("candidate") is not None:
         # 候補のときだけ（docs/data-schema.md。M4 のセッションには入れない）
         extra["candidate"] = exp["candidate"]
+    if exp.get("variant") is not None:
+        # 候補 r63 の後処理（docs/decisions/0055。hop_ms は上で 100）
+        for k in ("variant", "mean_n", "led_hold_ms"):
+            extra[k] = exp[k]
     if a.feat:
         extra["feature_set"] = exp["feature_set"]
         extra["feature_names"] = exp["feature_names"]

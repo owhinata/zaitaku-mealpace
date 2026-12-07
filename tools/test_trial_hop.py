@@ -299,7 +299,8 @@ echo "rsync $* lines=$n" >> "$FAKE_LOG"
 
 class CMakeTrialTargetTest(unittest.TestCase):
     """deploy-unoq-trial: 検査 → UNO Q の上の確かめ（偽の ssh）→ rsync（偽）の順。
-    ブランチの deploy-unoq は止まる。ビルドのディレクトリは一時ディレクトリ。
+    deploy-unoq は取り込みの後（0055）、守りなしで検査 → rsync（ssh なし。宛先は
+    ~/zaitaku-mealpace-device/）。ビルドのディレクトリは一時ディレクトリ。
     実機・本物の ssh・rsync は使わない。"""
 
     @classmethod
@@ -362,6 +363,7 @@ class CMakeTrialTargetTest(unittest.TestCase):
             env["FAKE_SSH_FAIL"] = "1"
         r = self.sp.run(
             [self.cmake, "--build", str(self.build), "--target", target],
+            stdin=self.sp.DEVNULL,  # 偽の rsync が標準入力を数える（端末を待たない）
             capture_output=True,
             text=True,
             env=env,
@@ -439,11 +441,27 @@ class CMakeTrialTargetTest(unittest.TestCase):
             *self.run_target("deploy-unoq-trial", fail_ssh=True), None
         )
 
-    def test_k6_deploy_unoq_is_refused_on_this_branch(self):
+    def test_k6_deploy_unoq_runs_checks_then_rsync_to_device_dir(self):
+        # 取り込みの後（0055）は試しの守りが無く、7009f19 と同じ形: 一覧の検査 2 つ →
+        # rsync（--files-from は DEPLOY_FILES、宛先は ~/zaitaku-mealpace-device/）。ssh は呼ばない
         rc, log, out = self.run_target("deploy-unoq")
-        self.assertNotEqual(rc, 0)
-        self.assertEqual(log, [])  # ssh も rsync も呼ばない
-        self.assertIn("deploy-unoq-trial を使う", out)
+        self.assertEqual(rc, 0, out[-2000:])
+        self.assertEqual([ln.split()[0] for ln in log], ["rsync"])
+        self.assertIn("--files-from=", log[0])
+        self.assertIn("DEPLOY_FILES", log[0])
+        self.assertTrue(
+            log[0].endswith("fakehost:zaitaku-mealpace-device/ lines=0"), log[0]
+        )
+        self.assertNotIn("deploy-unoq-trial を使う", out)
+        mk = (
+            self.build / "CMakeFiles" / "deploy-unoq.dir" / "build.make"
+        ).read_text(encoding="utf-8")
+        self.assertNotIn("trial/hop-100ms", mk)
+        i_grep = mk.index("DEPLOY_FILES に配れない行がある")
+        i_real = mk.index("device/unoq/ の普通のファイルではない")
+        i_rsync = mk.index("fake-rsync")
+        self.assertLess(i_grep, i_real)
+        self.assertLess(i_real, i_rsync)
 
 
 class HeaderTest(unittest.TestCase):

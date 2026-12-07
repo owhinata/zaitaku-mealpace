@@ -301,8 +301,17 @@ R63_MODEL = (
     "path=analysis/models/m4-t4mm-4.npz"
     " sha256=f4483423636ddeef00159e97245208e9ed6c454b41e27805171cce375a9d0a35"
 )
-# 評価側（0053 の 6）。plan のステップ 7・8 で入れる。None の間は 0053 の仮の文
-R63_EVAL_FROM: str | None = "20261208"
+# 装置の後処理の構成（docs/decisions/0055 の 2・6。0053 の R63-POST の行）。
+# ホップ 100 ms、直近 3 窓の確率の因果的な平均、緑の保持 1900 ms。record.py と
+# unoq_session_check.py が --candidate r63 で読む（r63_post()）。
+R63_POST = "variant=h100m3 hop_ms=100 mean=causal mean_n=3 led_hold_ms=1900"
+# 評価側（0053 の 6、0055 の 6）。期間は R63_EVAL_FROM（日 YYYYMMDD）・
+# R63_EVAL_FROM_TIME（HH:MM）・R63_EVAL_TZ の時刻から R63_EVAL_TO の日の終わりまで。
+# None の間は 0053 の仮の文。日単位の検査（assert_r63_train の (iv)・assert_r63_eval）は
+# R63_EVAL_FROM の日を使い、時刻の検査は r63_in_eval_window。
+R63_EVAL_FROM: str | None = None
+R63_EVAL_FROM_TIME: str | None = None
+R63_EVAL_TZ = "+09:00"
 R63_EVAL_TO: str | None = "20261210"
 R63_EXPECTED_EVAL: tuple | None = None
 R63_EVAL_PROC: str | None = (
@@ -310,15 +319,18 @@ R63_EVAL_PROC: str | None = (
     " breakdown=classify_run,cough_linked,fn_near3s,run_length feat=unused prob-breakdown=none"
 )
 R63_MARKER = "docs/log/r63-final-63.txt"  # 固定のパス。作るのは採点の入口（ステップ 9）
-R63_EVAL_WINDOW_PENDING = "（ステップ 7 で追記）"
+R63_EVAL_WINDOW_PENDING = "（0055 で追記）"
 R63_EVAL_PENDING = "（評価用の記録の採否の後に追記）"
 R63_EVAL_PROC_PENDING = "（ステップ 7 で追記）"
 
 
 def r63_expected_lines() -> list:
     """0053 にあるべき R63- の行（この順）。"""
-    if R63_EVAL_FROM is not None and R63_EVAL_TO is not None:
-        window = f"from={_dash(R63_EVAL_FROM)} to={_dash(R63_EVAL_TO)}"
+    if not r63_eval_window_pending():
+        window = (
+            f"from={_dash(R63_EVAL_FROM)}T{R63_EVAL_FROM_TIME}{R63_EVAL_TZ}"
+            f" to={_dash(R63_EVAL_TO)}"
+        )
     else:
         window = R63_EVAL_WINDOW_PENDING
     ev = R63_EVAL_PENDING
@@ -331,6 +343,7 @@ def r63_expected_lines() -> list:
         f"R63-TRAIN-CUTOFF: {_dash(R63_TRAIN_CUTOFF)}",
         f"R63-CONFIG: {R63_CONFIG}",
         f"R63-MODEL: {R63_MODEL}",
+        f"R63-POST: {R63_POST}",
         f"R63-EVAL-WINDOW: {window}",
         f"R63-EVAL: {ev}",
         f"R63-EVAL-PROC: {proc}",
@@ -363,6 +376,79 @@ def r63_model_path() -> Path:
 
 def r63_model_sha256() -> str:
     return R63_MODEL.split(" ")[1][len("sha256=") :]
+
+
+def r63_post() -> dict:
+    """R63_POST の値（variant は str、hop_ms・mean_n・led_hold_ms は int、mean は str）。"""
+    kv = dict(f.split("=", 1) for f in R63_POST.split(" "))
+    if set(kv) != {"variant", "hop_ms", "mean", "mean_n", "led_hold_ms"}:
+        raise SystemExit(f"{R63_DECISION}: R63-POST の鍵が違います: {R63_POST}")
+    return {
+        "variant": kv["variant"],
+        "hop_ms": int(kv["hop_ms"]),
+        "mean": kv["mean"],
+        "mean_n": int(kv["mean_n"]),
+        "led_hold_ms": int(kv["led_hold_ms"]),
+    }
+
+
+def r63_eval_window_pending() -> bool:
+    """期間（R63-EVAL-WINDOW）が未定か（from の日・時刻・to のどれかが None）。"""
+    return R63_EVAL_FROM is None or R63_EVAL_FROM_TIME is None or R63_EVAL_TO is None
+
+
+def _tz(tz: str):
+    import datetime as _dt
+
+    sign = -1 if tz[0] == "-" else 1
+    hh, mm = tz[1:].split(":")
+    return _dt.timezone(sign * _dt.timedelta(hours=int(hh), minutes=int(mm)))
+
+
+def r63_eval_from_dt():
+    """期間の始まり（時差つきの datetime、分まで）。未定なら None。"""
+    import datetime as _dt
+
+    if r63_eval_window_pending():
+        return None
+    hh, mm = R63_EVAL_FROM_TIME.split(":")
+    return _dt.datetime(
+        int(R63_EVAL_FROM[:4]), int(R63_EVAL_FROM[4:6]), int(R63_EVAL_FROM[6:]),
+        int(hh), int(mm), tzinfo=_tz(R63_EVAL_TZ),
+    )
+
+
+def r63_session_start(name: str):
+    """フォルダ名の YYYYMMDD-HHMMSS を R63_EVAL_TZ（+09:00。record.py が PC の現地時刻で
+    付ける）の時刻として読む（0055 の 6 の 3）。形が違えば None。"""
+    import datetime as _dt
+
+    stamp = name[:15]
+    if not (
+        len(stamp) == 15
+        and stamp[:8].isdigit()
+        and stamp[8] == "-"
+        and stamp[9:].isdigit()
+        and (len(name) == 15 or name[15] == "_")
+    ):
+        return None
+    try:
+        t = _dt.datetime.strptime(stamp, "%Y%m%d-%H%M%S")
+    except ValueError:
+        return None
+    return t.replace(tzinfo=_tz(R63_EVAL_TZ))
+
+
+def r63_in_eval_window(name: str) -> bool:
+    """セッションの始まり ≥ from（分まで、時差つき）かつ、始まりの日 ≤ to（0055 の 5.1 の 10・6）。
+    期間が未定なら ValueError（呼ぶ側が「期間が未定」として扱う）。名前の形が違えば偽。"""
+    start = r63_eval_from_dt()
+    if start is None:
+        raise ValueError("R63-EVAL-WINDOW が未定")
+    t = r63_session_start(name)
+    if t is None:
+        return False
+    return t >= start and t.strftime("%Y%m%d") <= R63_EVAL_TO
 
 
 def assert_r63_train(train_names: Sequence[str], extra_names: Sequence[str]) -> None:
@@ -413,7 +499,13 @@ def r63_eval_pending() -> list:
     """評価側の定数のうち、まだ None（0053 の仮の文）のものの名前。"""
     return [
         k
-        for k in ("R63_EVAL_FROM", "R63_EVAL_TO", "R63_EXPECTED_EVAL", "R63_EVAL_PROC")
+        for k in (
+            "R63_EVAL_FROM",
+            "R63_EVAL_FROM_TIME",
+            "R63_EVAL_TO",
+            "R63_EXPECTED_EVAL",
+            "R63_EVAL_PROC",
+        )
         if globals()[k] is None
     ]
 

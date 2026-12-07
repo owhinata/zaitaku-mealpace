@@ -326,12 +326,17 @@ data/raw/20261030-120000_self_water/
 - 候補のセッション（`record.py --unoq-detector --candidate r63`。#63、docs/decisions/0053）: `candidate` = `"r63"` を足す（候補のときだけ。M4 のセッションには
   このキーが無い）。`m4_config` は 0053 の `R63-CONFIG`（M4-CONFIG の後ろに ` arch=t4mm`）、`model` は 0053 の `R63-MODEL`
   （`{"path": "analysis/models/m4-t4mm-4.npz", "sha256": …}`）。検出器には `--model m4-t4mm-4.npz` を渡す（`remote_command` に残る）。ほかのキーは M4 と同じ。
+  - 装置の後処理（docs/decisions/0055、0053 の `R63-POST`）: 検出器に `--variant h100m3` も渡し、`hop_ms` は **100**（`detect.csv`・`feat.csv` の窓の
+    `window_t_ms` は 100 ms ごと）。`variant` = `"h100m3"`、`mean_n` = 3（後処理の前に直近 3 窓の確率の因果的な算術平均。`detect.csv` の `prob` は平均の前の値、
+    `positive`・`led` は平均の後の後処理の出力）、`led_hold_ms` = 1900（緑の保持）を足す。`windows_lost` はホップ 100 ms の 1.5 倍以上の飛びで数える。
+    この 3 つのキーは候補のときだけ（M4 のセッションには無く、`hop_ms` は 250）。
 
 ### 検出器の標準出力の行（`detector.py`。1 行 = 空白区切り）
 
 - `H <JSON>`（最初に 1 回）: `fw`、`m4_config`、`model_sha256`、`code_sha256`（配った `.py`・`.npy`・`.npz` を名前の順に「`<名前> <sha256>`」の行に並べた文字列の
   sha256）、`window_ms`、`hop_ms`、`input`（`live` / `replay`）、`device`、`rpc`、`python`・`numpy`・`blas`・`threads`、`heartbeat_s`・`heartbeat_timeout_s`（ライブのとき。0.5・2.0 秒）、
-  `feature_set`・`feature_names`（`--feat` のとき）。
+  `feature_set`・`feature_names`（`--feat` のとき）。`--variant h100m3`（候補 r63 のとき。docs/decisions/0055）では `hop_ms` が 100 になり、平らなキー
+  `variant`（`"h100m3"`）・`mean_n`（3）・`led_hold_ms`（1900）が加わる。`--variant` が無ければこの 3 つのキーは無い。
 - `F <window_t_ms> <f0> … <f81>`（`--feat` のとき、D 行の直前）。数の配列を出すのはこの行だけ（長さ 82）。
 - `D <window_t_ms> <t_ms> <prob> <positive> <led>`（窓ごと）。
 - `T <window_t_ms> <proc_us> <lat_us> <queue> <backlog>`（窓ごと、同じ窓の D 行と RPC の後。整数）。
@@ -396,3 +401,5 @@ AudioStudio の録音（`data/raw/studio/`）と候補のセッションの `can
 変換は要らない（docs/decisions/0053）。
 装置のセッション（`fw` = `unoq-detector`、`detect_rx.csv`。#47）の追記も既存のファイル・列・単位・フレーム形式を変えていないので、変換は要らない。
 候補のセッションの `meta.json` の `candidate`（#63、docs/decisions/0053）もキーを足しただけで、既存のファイル・列・単位を変えていないので、変換は要らない。
+候補のセッションの `variant`・`mean_n`・`led_hold_ms` と `hop_ms` 100（docs/decisions/0055）もキーを足し、候補のセッションの窓の間隔を変えただけで、
+既存のファイル・列・単位を変えていない（M4 のセッションは `hop_ms` 250 のまま）ので、変換は要らない。

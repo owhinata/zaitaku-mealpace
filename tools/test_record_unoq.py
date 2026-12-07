@@ -61,7 +61,7 @@ n = cfg.get("n")
 k = 0
 while (n is None or k < n) and not eof.is_set():
     time.sleep(cfg.get("pause", {}).get(str(k), 0))
-    wms = 250 * k + cfg.get("w0", 0)
+    wms = cfg.get("hop", 250) * k + cfg.get("w0", 0)
     if cfg.get("feat"):
         w("F %d " % wms + " ".join(["4321.5678"] * 82))
     w("D %d %d 0.777777777 %d %d" % (wms, wms + 1000 + cfg.get("lag", 30), k % 2, 1 + k % 2))
@@ -119,6 +119,9 @@ def good_header(feat=False, no_rpc=False, candidate=None) -> dict:
     if feat:
         h["feature_set"] = exp["feature_set"]
         h["feature_names"] = exp["feature_names"]
+    if candidate == "r63":
+        # --variant h100m3 の H 行（docs/decisions/0055。device/unoq/detector.py の H 行の形）
+        h.update(hop_ms=100, variant="h100m3", mean_n=3, led_hold_ms=1900)
     return h
 
 
@@ -151,6 +154,8 @@ class UnoqMainTest(unittest.TestCase):
     ):
         det = dict(det or {})
         det.setdefault("pidfile", str(self.pidfile))
+        if "r63" in args:
+            det.setdefault("hop", 100)
         if "header" not in det:
             det["header"] = good_header(
                 feat="--feat" in args,
@@ -933,7 +938,7 @@ class CommandTest(unittest.TestCase):
         args = record.detector_args("hw:CARD=Audio,DEV=0", True, True, exp)
         cmd = record.unoq_detector_argv("h", args)[-1]
         self.assertIn(
-            "--feat --no-rpc --model m4-t4mm-4.npz --expect-config "
+            "--feat --no-rpc --model m4-t4mm-4.npz --variant h100m3 --expect-config "
             f"'{fixed_eval.R63_CONFIG}' --expect-sha256 {exp['model']['sha256']}",
             cmd,
         )
@@ -965,6 +970,30 @@ class CommandTest(unittest.TestCase):
 
 # --- unoq_session_check.py（plan #47 の 9 節） ---
 
+
+def r63_meta() -> dict:
+    """候補 r63 のセッションの meta.json の値（0053 の R63-CONFIG・R63-MODEL・
+    R63-POST。H 行にも同じ後処理の値。docs/decisions/0055 の D7）。"""
+    fixed_eval, _, _ = record.analysis_modules()
+    post = {"hop_ms": 100, "variant": "h100m3", "mean_n": 3, "led_hold_ms": 1900}
+    return {
+        "m4_config": fixed_eval.R63_CONFIG,
+        "model": record.m4_model_fields(fixed_eval.R63_MODEL),
+        "candidate": "r63",
+        **post,
+        "unoq_detector": {
+            "header": dict(post),
+            "end": {
+                "stop": "eof",
+                "overrun_lines": 0,
+                "rpc_errors": 0,
+                "anchor_spread_ms": 0.1,
+                "clock_drift_min_ms": -0.5,
+                "clock_drift_max_ms": 26.6,
+            },
+        },
+    }
+
 MARK_PROB = "0.636363636"
 MARK_FEAT = "9876.54321"
 
@@ -979,7 +1008,7 @@ def make_device_session(
     d.mkdir()
     n = kw.get("n", 40)
     skip = set(kw.get("skip", ()))
-    w = [250 * k for k in range(n) if k not in skip]
+    w = [kw.get("hop", 250) * k for k in range(n) if k not in skip]
     t = [x + 1040 for x in w]
     with (d / "detect.csv").open("w", newline="", encoding="utf-8") as f:
         c = csv.writer(f)
@@ -1082,14 +1111,11 @@ class SessionCheckTest(unittest.TestCase):
         """--candidate r63（plan #63 の 5 節）: 条件 7 を R63 の構成・重み・
         candidate で照らす。M4 の照合（既定）は候補のセッションを通さない。"""
         fixed_eval, _, _ = record.analysis_modules()
-        r63 = {
-            "m4_config": fixed_eval.R63_CONFIG,
-            "model": record.m4_model_fields(fixed_eval.R63_MODEL),
-            "candidate": "r63",
-        }
+        r63 = r63_meta()
+        r63["unoq_detector"]["header"] = good_header(feat=True, no_rpc=True, candidate="r63")
 
         def seven(cand, meta=None):
-            d = make_device_session(self.root, meta=meta or {})
+            d = make_device_session(self.root, meta=meta or {}, hop=100 if cand == "r63" else 250)
             try:
                 out = unoq_session_check.analyze(d, cand)
             finally:

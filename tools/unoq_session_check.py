@@ -3,13 +3,18 @@
 9 節。docs/decisions/0037 の 5 の捨てる条件（装置）1〜9）。
 
 使い方: .venv/bin/python tools/unoq_session_check.py data/raw/<セッション> [--candidate r63]
-  --candidate r63（Issue #63、docs/decisions/0053）: 条件 7 の構成と重みを
+  --candidate r63（Issue #63、docs/decisions/0053・0055）: 条件 7 の構成と重みを
   R63-CONFIG・R63-MODEL と照らし、meta.json の candidate が r63 であることも見る。
+  装置の後処理（0053 の R63-POST）の hop_ms 100・variant・mean_n・led_hold_ms を
+  meta.json と H 行で照らし、条件 1 の飛びはホップ 100 ms で数える（0055 の 5.1）。
+  10（期間。0055 の 5.1 の 10）: セッションの始まり（フォルダ名、+09:00）≥ from、
+  日 ≤ to。評価の meal（名前が _self_meal で終わる）だけに当て、ほかのセッション
+  （着けた water など）には「当てない」と出す。期間が未定なら当たる。
 
 読むもの: detect.csv と feat.csv の最初の 2 列（t_ms・window_t_ms）だけ（行の列の
 数は数えるが、3 列目以降を数として読まない・出さない）、feat.csv のヘッダ（次元の
 数）、detect_rx.csv、events.csv、meta.json。
-出すもの: 1〜9 の「当たる / 当たらない」と数、ほかに窓の数・記録の長さ・止まり方・
+出すもの: 1〜9（--candidate r63 では 10 も）の「当たる / 当たらない」と数、ほかに窓の数・記録の長さ・止まり方・
 時間・時計の診断値。採否は人が決める（自動では決めない）。
 出さないもの: positive・prob・led・FEAT の値と、それらの集計。
 
@@ -110,6 +115,30 @@ def clock_verdict(end: dict) -> str:
     return f"{rule} → {_hit(hit)}"
 
 
+def _same(got, want) -> bool:
+    """型まで同じ（bool を int として通さない。100.0 は 100 と同じにしない）。"""
+    return type(got) is type(want) and got == want
+
+
+def period_line(name: str, fixed_eval) -> str:
+    """10. 期間（0055 の 5.1 の 10・6）。評価の meal（R63_EVAL_SUFFIX）だけに当てる。
+    名前（時刻）だけを見る。"""
+    start = fixed_eval.r63_session_start(name)
+    shown = start.isoformat() if start is not None else "読めない"
+    head = f"10. 期間（セッションの始まり {shown}）: "
+    if not name.endswith(fixed_eval.R63_EVAL_SUFFIX):
+        return (
+            head
+            + f"評価の meal ではない（名前が {fixed_eval.R63_EVAL_SUFFIX} で終わらない）→ 当てない"
+        )
+    if fixed_eval.r63_eval_window_pending():
+        return head + "期間が未定（0053 の R63-EVAL-WINDOW）→ 当たる"
+    frm = fixed_eval.r63_eval_from_dt().isoformat(timespec="minutes")
+    to = fixed_eval._dash(fixed_eval.R63_EVAL_TO)
+    ok = fixed_eval.r63_in_eval_window(name)
+    return head + f"from {frm} 以上・日が {to} 以下 → {_hit(not ok)}"
+
+
 def analyze(d: Path, candidate: str | None = None) -> list[str]:
     fixed_eval, _, features_np = record.analysis_modules()
     meta = json.loads((d / "meta.json").read_text(encoding="utf-8"))
@@ -133,9 +162,10 @@ def analyze(d: Path, candidate: str | None = None) -> list[str]:
     if not det:
         return out + ["detect.csv に窓の行がありません（使わない）"]
 
-    # 1. 窓の取りこぼし
+    # 1. 窓の取りこぼし（飛びは期待のホップの 1.5 倍。候補 r63 は 100 ms、0055 の 5.1）
+    hop_ms = fixed_eval.r63_post()["hop_ms"] if candidate == "r63" else 250
     r1 = (
-        check_session.analyze(w, 250.0)
+        check_session.analyze(w, float(hop_ms))
         if len(w) > 1
         else {"lost": 0, "loss_rate": 0.0}
     )
@@ -229,6 +259,30 @@ def analyze(d: Path, candidate: str | None = None) -> list[str]:
     }
     if candidate is not None:
         checks[f"candidate = {candidate}"] = meta.get("candidate") == candidate
+    if candidate == "r63":
+        # 装置の後処理（0053 の R63-POST、0055 の D7）。meta.json と H 行の両方
+        post = fixed_eval.r63_post()
+        head = (meta.get("unoq_detector") or {}).get("header") or {}
+        for k in record.UNOQ_VARIANT_KEYS:
+            checks[f"{k} = {post[k]}（meta.json）"] = _same(meta.get(k), post[k])
+            checks[f"{k} = {post[k]}（H 行）"] = _same(head.get(k), post[k])
+        # H 行の構成・重み・コード・rpc・FEAT（record.py の記録の前の照合と同じ関数）
+        raw_head = (meta.get("unoq_detector") or {}).get("header")
+        if not isinstance(raw_head, dict) or not raw_head:
+            checks["H 行（meta.json の unoq_detector.header）が無い"] = False
+        else:
+            exp = record.expected_unoq("r63")
+            err = record.header_error(raw_head, exp, has_feat, True) or (
+                record.variant_error(raw_head, exp)
+            )
+            checks[f"H 行: {err}" if err else "H 行の照合"] = err is None
+        # 窓の間隔（0055 の D7）: 隣との差がすべてちょうど hop_ms。採点（m4_final_eval の
+        # load_detect）は 1 つでも違えば止まるので、取りこぼし 1 窓でも当たる
+        diffs = [b - a for a, b in zip(w, w[1:])]
+        off_grid = sum(1 for x in diffs if x != hop_ms)
+        checks[
+            f"隣との差がちょうど {hop_ms} ms（0055 の D7。1 つでも違えば採点が止まるので採用しない）"
+        ] = off_grid == 0
     checks |= {
         "FEAT あり": has_feat,
         "FEAT の次元 82": f_dims == 82 and feat_cols <= {84},
@@ -243,6 +297,11 @@ def analyze(d: Path, candidate: str | None = None) -> list[str]:
     out.append(
         "7. 装置・構成・FEAT: "
         + ("すべて合う" if not ng else "合わない: " + "、".join(ng))
+        + (
+            f"（隣との差が {hop_ms} ms でない所 {off_grid} 個）"
+            if candidate == "r63"
+            else ""
+        )
         + f" → {_hit(bool(ng))}"
     )
     # 8. conv の綴り
@@ -268,6 +327,9 @@ def analyze(d: Path, candidate: str | None = None) -> list[str]:
         + (f"（{'; '.join(wk)}）" if wk else "")
         + " → 人が s に関わるかを決める"
     )
+
+    if candidate == "r63":
+        out.append(period_line(d.name, fixed_eval))
 
     # ほか
     end = (meta.get("unoq_detector") or {}).get("end") or {}
@@ -304,8 +366,9 @@ def main(argv=None) -> int:
         "--candidate",
         default=None,
         choices=record.UNOQ_CANDIDATES,
-        help="候補のセッション（r63: 条件 7 を 0053 の R63-CONFIG・R63-MODEL と "
-        "meta.json の candidate で照らす）。省けば M4（0038）",
+        help="候補のセッション（r63: 条件 7 を 0053 の R63-CONFIG・R63-MODEL・"
+        "R63-POST と meta.json の candidate で照らし、1 の飛びを 100 ms で数え、"
+        "10 の期間を見る）。省けば M4（0038）",
     )
     a = ap.parse_args(argv)
     for ln in analyze(a.session, a.candidate):

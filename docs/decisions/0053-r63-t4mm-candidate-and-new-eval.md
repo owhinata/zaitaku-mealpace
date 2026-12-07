@@ -83,6 +83,7 @@ R63-TRAIN-CUTOFF: 2026-11-30
 ```
 R63-CONFIG: set=mfe40 classifier=cnn seeds=0,1,2 hard_negative=none post=hyst threshold=- enter=0.85 exit=0.65 cap_s=none refractory_s=0.5 arch=t4mm
 R63-MODEL: path=analysis/models/m4-t4mm-4.npz sha256=f4483423636ddeef00159e97245208e9ed6c454b41e27805171cce375a9d0a35
+R63-POST: variant=h100m3 hop_ms=100 mean=causal mean_n=3 led_hold_ms=1900
 ```
 
 - **選び方の記録**: 0038 の規則（学習側 CV の格子）ではなく、xiao 側の実験（AudioStudio の録音での比較、人の試用）で選んだ。弱い点をそのまま書く:
@@ -142,7 +143,7 @@ R63-MODEL: path=analysis/models/m4-t4mm-4.npz sha256=f4483423636ddeef00159e97245
 - 印は `docs/log/r63-final-63.txt`（固定のパス）。
 
 ```
-R63-EVAL-WINDOW: from=2026-12-08 to=2026-12-10
+R63-EVAL-WINDOW: （0055 で追記）
 R63-EVAL: （評価用の記録の採否の後に追記）
 R63-EVAL-PROC: range=o-start windows=start>=o-start device-agree=poststepper,ledstepper breakdown=classify_run,cough_linked,fn_near3s,run_length feat=unused prob-breakdown=none
 ```
@@ -266,6 +267,18 @@ R63-EVAL-PROC: range=o-start windows=start>=o-start device-agree=poststepper,led
   ホップ・平均・緑の保持の値をどの行に書くかは、評価の録音より前に、新しい decision と plan（Codex のレビュー、人の承認）で固定する。それまで評価の `meal` を録らない
   （12/8 からの期間は、新しい decision が置き換えるまで使わない）。
 - 訂正: この追記は、同じ日に書いた前の版（`04df0c4`。「R63 の評価は行わない。新しい評価は #64 に移す」）を置き換える。前の版はメインの読み違いで、人の決定は上のとおり。
+
+## 追記（2026-12-07）: `R63-POST` の行と、期間の行の置き換え（docs/decisions/0055）
+
+- 0055（R63 の評価をホップ 100 ms＋直近 3 窓の平均で行う記録）の 6 のとおり、新しい接頭辞ではなくこの記録の `R63-` の行を直す（0037 の追記 10/29 と同じやり方）。
+  行と `analysis/fixed_eval.py` の定数は同じコミットで直した。
+- 5 節の `R63-MODEL` の次に `R63-POST: variant=h100m3 hop_ms=100 mean=causal mean_n=3 led_hold_ms=1900` を足した（定数 `R63_POST`、値を読む `r63_post()`）。
+  ホップ 100 ms、後処理の前に直近 3 窓の確率の因果的な算術平均、緑の保持 1900 ms。`R63-CONFIG`・`R63-MODEL` は変えていない。
+- 6.5 の `R63-EVAL-WINDOW: from=2026-12-08 to=2026-12-10` は使わない（0055 の J4）。行を仮の文 `R63-EVAL-WINDOW: （0055 で追記）` に置き換えた
+  （定数 `R63_EVAL_FROM` と `R63_EVAL_FROM_TIME` は None、`R63_EVAL_TO` は 2026-12-10 のまま）。着けた `water` の確かめ（0055 の 7.4）が済んだ後に、メインが
+  `from=2026-12-07T<HH:MM>+09:00 to=2026-12-10` の形で埋める。期間の始まりは日ではなく分までの時刻（時差つき）で、6.1 の「翌日から」は 0055 の 6 の規則
+  （行を入れたコミットの時刻 < `from` ≤ セッションの始まり、始まりの日 ≤ `to`）に置き換わる。それまで評価の `meal` を録らない。
+- `R63-EVAL`・`R63-EVAL-PROC` は変えていない。
 
 ## 結果（未実施）
 
