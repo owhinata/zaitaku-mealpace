@@ -1,15 +1,19 @@
 """detector.py の --variant（R63 の評価の構成、Issue #63、plan #63 の 5 節 3、
 docs/decisions/0055）のテスト。PC で合成だけ（data/ を使わない。記録の音声を使わない）。
 
-- 受け付け: --standalone の無い --live（tools/record.py --candidate r63 の経路）と
-  --replay --no-rpc だけ。--trial・--standalone・--selftest・ほかの重み・閉じた集合の外の
-  名前は断る。--expect-config・--expect-sha256 が R63 の値でなければ入力を開く前に 2。
+- 受け付け: --standalone の無い --live（tools/record.py --candidate r63 の経路）、
+  --live --standalone（service の既定、docs/decisions/0057）と --replay --no-rpc だけ。
+  --trial・--replay --standalone・--standalone での --feat・--no-rpc・--selftest・ほかの重み・
+  閉じた集合の外の名前は断る。--expect-config・--expect-sha256 が R63 の値でなければ入力を開く前に 2。
 - H 行: hop_ms 100 と平らな鍵 variant・mean_n・led_hold_ms（--variant が無ければ鍵は無い）。
 - 出力のキューの上限: 20 窓分（既定は 8 窓分のまま）。
 - 再生（--replay --no-rpc --variant h100m3、--feat あり・なし）の窓は 100 ms おきで、PC の
   再計算（postprocess.causal_mean → post_mask(hop_s=0.1) → LedStepper(hold_ms=1900)。FEAT は
   features_np.mfe_and_feat）と一致する。
 - ライブの記録の経路（偽の arecord・偽の McuLink）も 100 ms おきの窓を出す。
+- 単独モード（--live --standalone --variant h100m3、偽の arecord・偽の McuLink、標準入力は
+  /dev/null）の RPC の並びは、同じ入力の再生の D 行の led と同じ。標準出力は空、標準エラーは
+  文だけで、始めに構成の行が 1 行ある（0057）。
 
 既定の起動が取り込みの前（7009f19）と同じことは analysis/test_trial_main_crosscheck.py。
 
@@ -21,6 +25,7 @@ import io
 import json
 import os
 import pathlib
+import re
 import sys
 import tempfile
 import threading
@@ -206,6 +211,8 @@ class VariantArgsTest(unittest.TestCase):
     def test_v1_accepts_record_path_and_replay(self):
         good = (
             ["--live"],
+            ["--live", "--standalone"],
+            ["--live", "--standalone", "--device", "hw:1"],
             ["--live", "--feat"],
             ["--live", "--no-rpc"],
             ["--live", "--feat", "--no-rpc"],
@@ -220,7 +227,10 @@ class VariantArgsTest(unittest.TestCase):
 
     def test_v2_refuses_other_forms(self):
         bad = (
-            ["--live", "--standalone", "--variant", VAR, "--model", T4MM],
+            ["--live", "--standalone", "--variant", VAR],
+            ["--live", "--standalone", "--variant", VAR, "--model", "m4-0038.npz"],
+            ["--live", "--standalone", "--no-rpc", "--variant", VAR, "--model", T4MM],
+            ["--live", "--standalone", "--feat", "--variant", VAR, "--model", T4MM],
             ["--live", "--standalone", "--trial", VAR, "--variant", VAR, "--model", T4MM],
             ["--replay", "--no-rpc", "--trial", VAR, "--variant", VAR, "--model", T4MM],
             ["--replay", "--variant", VAR, "--model", T4MM],
@@ -399,7 +409,11 @@ class VariantGuardTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             mark = pathlib.Path(d) / "started"
             fake = [sys.executable, "-I", "-c", f"open({str(mark)!r}, 'w').close()"]
-            head = ["--live"] if mode == "live" else ["--replay", "--no-rpc"]
+            head = {
+                "live": ["--live"],
+                "standalone": ["--live", "--standalone"],
+                "replay": ["--replay", "--no-rpc"],
+            }[mode]
             r, w = os.pipe()
             os.close(w)
             out, err = io.StringIO(), io.StringIO()
@@ -420,7 +434,7 @@ class VariantGuardTest(unittest.TestCase):
 
     def test_v7_wrong_expect_values_stop_before_start(self):
         cfg63, sha63 = detector.TRIAL_CONFIG, detector.TRIAL_SHA256
-        for mode in ("live", "replay"):
+        for mode in ("live", "standalone", "replay"):
             for cfg, sha in (
                 (CFG, M4_SHA),
                 (cfg63, M4_SHA),
@@ -441,7 +455,7 @@ class VariantGuardTest(unittest.TestCase):
                     self.assertNotIn("重みの sha256", err)
 
     def test_v8_other_file_under_r63_name_stops(self):
-        for mode in ("live", "replay"):
+        for mode in ("live", "standalone", "replay"):
             with self.subTest(mode=mode):
                 rc, out, err, started = self.run_guarded(
                     mode,
@@ -554,6 +568,124 @@ class VariantLiveTest(unittest.TestCase):
         # 窓ごとに 1 回送る（ほかに 1 秒の無出力の消灯がありうる）
         self.assertGreaterEqual(len(log[1:-2]), n)
         self.assertIn(2, log)
+
+
+def runs_of(seq, value):
+    """seq の中で value が続く長さの並び。"""
+    out, n = [], 0
+    for x in seq:
+        if x == value:
+            n += 1
+        elif n:
+            out.append(n)
+            n = 0
+    if n:
+        out.append(n)
+    return out
+
+
+class VariantStandaloneTest(unittest.TestCase):
+    """--live --standalone --variant h100m3（service zaitaku-detector の既定、
+    docs/decisions/0057）。偽の arecord・偽の McuLink、標準入力は /dev/null（systemd と
+    同じ）。term_after 秒後の SIGTERM で止める。"""
+
+    FAKE_SRC = td.StandaloneTest.FAKE_SRC  # 引数なし: 書いた後 30 秒待つ
+    SECONDS = 4
+
+    @classmethod
+    def setUpClass(cls):
+        cls.f = fixture()
+        # 陽性の窓（顔 = 2）を含む 4 秒（VariantLiveTest と同じ区間）
+        cls.pcm = cls.f["wav"][48000 * 8 : 48000 * (8 + cls.SECONDS)].tobytes()
+        with syn_r63_constants():
+            rc, lines, err, _ = run_replay(
+                variant_argv(["--replay", "--no-rpc"], CFG, cls.f["syn_sha"]),
+                cls.pcm,
+                cls.f["syn"],
+            )
+        assert rc == 0, err
+        cls.replay = urc.collect(lines)
+        # 窓ごとの prob（行に書かれた文字列のまま）
+        cls.probs = [ln.split()[3] for ln in lines if ln.startswith("D ")]
+        cls.res = cls.run_standalone()
+
+    @classmethod
+    def run_standalone(cls, term_after=4.0):
+        """(rc, 標準出力, 標準エラー, 偽の McuLink の記録)。"""
+        with tempfile.TemporaryDirectory() as d:
+            pcm_path = pathlib.Path(d) / "pcm.raw"
+            pcm_path.write_bytes(cls.pcm)
+            fake = [
+                "sh",
+                "-c",
+                f'exec "{sys.executable}" -I -c "$0" "$@" < "{pcm_path}"',
+                cls.FAKE_SRC,
+            ]
+            null = os.open(os.devnull, os.O_RDONLY)
+            timer = threading.Timer(
+                term_after, os.kill, (os.getpid(), detector.signal.SIGTERM)
+            )
+            log, out, err = [], io.StringIO(), io.StringIO()
+            timer.start()
+            try:
+                with contextlib.redirect_stderr(err), syn_r63_constants():
+                    rc = detector.main(
+                        variant_argv(
+                            ["--live", "--standalone"], CFG, cls.f["syn_sha"]
+                        ),
+                        open_link=lambda: td.FakeLink(log),
+                        live_argv=fake,
+                        stdin_fd=null,
+                        stdout=out,
+                        model_path=cls.f["syn"],
+                    )
+            finally:
+                timer.cancel()
+                os.close(null)
+        return rc, out.getvalue(), err.getvalue(), log
+
+    def test_v11_rpc_sequence_matches_replay_led(self):
+        rc, out, err, log = self.res
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out, "")
+        led = [r[4] for r in self.replay["D"]]
+        n = trial_hop.device_windows(48000 * self.SECONDS, 1600)
+        self.assertEqual(len(led), n)
+        self.assertIn(f"終わり（signal）windows={n} ", err)
+        self.assertIn("rpc_errors=0", err)
+        self.assertIn("overrun_lines=0", err)
+        # 最初の消灯、窓ごとの led（再生と同じ並び）、（窓が止まって 1 秒の消灯）、
+        # 最後の消灯と close
+        self.assertEqual(log[0], 0)
+        self.assertEqual(log[1 : 1 + n], led)
+        self.assertIn(log[1 + n :], ([0, "close"], [0, 0, "close"]))
+        # 緑の保持（1900 ms）: 続く緑の長さが再生と同じ（保持そのものは Detector の
+        # テストが受け持つ）
+        self.assertTrue(runs_of(led, 2))
+        self.assertEqual(runs_of(log[1 : 1 + n], 2), runs_of(led, 2))
+
+    def test_v12_stderr_has_config_line_and_no_window_values(self):
+        rc, out, err, _ = self.res
+        self.assertEqual(rc, 0, err)
+        lines = err.splitlines()
+        i = [k for k, ln in enumerate(lines) if "単独モードで始める" in ln]
+        self.assertEqual(len(i), 1)
+        self.assertEqual(
+            lines[i[0] + 1],
+            "detector: 構成: --variant h100m3（ホップ 100 ms、直近 3 窓の平均、"
+            "緑の保持 1900 ms）、重み m4-t4mm-4.npz",
+        )
+        self.assertEqual(sum("構成: --variant" in ln for ln in lines), 1)
+        self.assertNotIn("試し", err)
+        for ln in lines:
+            with self.subTest(line=ln[:40]):
+                self.assertTrue(ln.startswith("detector: "), ln)
+                body = ln[len("detector: ") :]
+                self.assertIsNone(re.match(r"[HFDTE] ", body), ln)
+        self.assertTrue(self.probs)
+        for p in self.probs:
+            if len(p) >= 6:  # 短い値（0 など）は文の数と紛れる
+                self.assertNotIn(p, err)
 
 
 if __name__ == "__main__":

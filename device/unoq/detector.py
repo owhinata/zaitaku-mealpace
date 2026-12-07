@@ -21,6 +21,8 @@
   （H・F・D・T・E のどれも出さない）。--feat・--no-rpc とは併用しない。止まった
   ときの消灯は MCU の 2 秒（0049）が受け持つ。標準エラーには始めに code_sha256 の
   先頭 12 桁、終わりに窓の数と失敗の数を 1 行ずつ出す（窓ごとの値は出さない）。
+  service の ExecStart は 2026-12-07 から R63 の候補・--variant h100m3 の形（下の
+  「R63 の評価の構成」の節、docs/decisions/0057）。
   試し（Issue #64、docs/decisions/0054。ブランチ trial/hop-100ms だけ。評価ではない）:
       ... python3 -B detector.py --live --standalone --trial <変種> \\
       --model m4-t4mm-4.npz --expect-config '<R63-CONFIG>' --expect-sha256 <sha256>
@@ -36,14 +38,20 @@
       ... detector.py --live [--feat] [--no-rpc] --variant h100m3 \
       --model m4-t4mm-4.npz --expect-config '<R63-CONFIG>' --expect-sha256 <sha256>
       照合用: ... detector.py --replay --no-rpc [--feat] --variant h100m3 ...
+      単独モード（service zaitaku-detector の既定、docs/decisions/0057）:
+      ... python3 -B detector.py --live --standalone [--device <PCM 名>] \\
+      --model m4-t4mm-4.npz --variant h100m3 \\
+      --expect-config '<R63-CONFIG>' --expect-sha256 <sha256>
   変種は VARIANTS の 1 つ（h100m3: ホップ 100 ms、直近 3 窓の平均、緑の保持 1900 ms。
   値は trial_params と同じ）。--variant は --standalone の無い --live（tools/record.py
-  --candidate r63 の経路）と --replay --no-rpc だけで受け、--trial・--standalone・
-  --selftest・ほかの重みとは併用しない。--expect-config・--expect-sha256 が R63 の値で
-  なければ始めない（--trial と同じ）。試しの集計（TrialStats）は使わず、行と標準エラー
-  は既定の経路と同じ形。出力のキューの上限は VARIANT_STALL_WINDOWS（20 窓 = 2 秒分）。
-  H 行の hop_ms は 100 になり、"variant"・"mean_n"・"led_hold_ms" の鍵が付く。
-  --variant が無ければ前と同じ（鍵も無い）。
+  --candidate r63 の経路）、--live --standalone（--feat・--no-rpc なし。0057）、
+  --replay --no-rpc の 3 つの形だけで受け、--trial・--selftest・ほかの重みとは
+  併用しない。--expect-config・--expect-sha256 が R63 の値でなければ始めない（--trial
+  と同じ）。試しの集計（TrialStats）は使わず、行と標準エラーは既定の経路と同じ形。
+  出力のキューの上限は VARIANT_STALL_WINDOWS（20 窓 = 2 秒分）。H 行の hop_ms は 100 に
+  なり、"variant"・"mean_n"・"led_hold_ms" の鍵が付く。単独モードでは行を出さず
+  （NullOutput）、標準エラーの「単独モードで始める…」の後に構成の行を 1 行だけ足す。
+  --variant が無ければ前と同じ（鍵も構成の行も無い）。
 
 手順: 照合（features_np_ref.npz との差 1e-5、im2col の新旧の差 1e-6）→ 重み
 （--model。既定 m4-0038.npz）の sha256 と構成の照合（違えば消灯のまま 2 で終わる）→ 試しの推論
@@ -831,11 +839,12 @@ def parse_args(argv):
             ap.error("--variant と --trial は併用しない（#63、0055）")
         if not (
             (a.live and not a.standalone)
+            or (a.live and a.standalone and not a.no_rpc)
             or (a.replay and a.no_rpc and not a.standalone)
         ):
             ap.error(
-                "--variant は --standalone の無い --live か --replay --no-rpc の"
-                "ときだけ（#63、0055）"
+                "--variant は --live（--standalone のときは --no-rpc なし）か"
+                " --replay --no-rpc のときだけ（#63、0055・0057）"
             )
         if a.model != TRIAL_MODEL:
             ap.error(f"--variant では --model {TRIAL_MODEL} を付ける（#63、0055）")
@@ -960,6 +969,13 @@ def main(
             "単独モードで始める（標準出力に行を出さない。code_sha256 先頭 12 桁 "
             f"{head['code_sha256'][:12]}）"
         )
+        if variant is not None:
+            # 構成の文だけ（値・確率は出さない。0057）。--variant が無ければ足さない
+            _log(
+                f"構成: --variant {variant['variant']}（ホップ "
+                f"{variant['hop_ms']} ms、直近 {variant['mean_n']} 窓の平均、"
+                f"緑の保持 {variant['led_hold_ms']} ms）、重み {a.model}"
+            )
     elif variant is not None:
         out = Output(
             3 if a.feat else 2,

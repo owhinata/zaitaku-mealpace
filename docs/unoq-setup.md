@@ -233,7 +233,8 @@ UNO Q の時計は起動の後に進むことがある（10/13、ファイルの
   11/3（#53）から一覧に `zaitaku-detector.service`（単独モードのユニット）を足して 15 個。`.service` は `code_sha256` に入らない（`.py`・`.npy`・`.npz` だけを数える）。
   12 月（#63、docs/decisions/0053）に R63 の候補の重み `m4-t4mm-4.npz`（`analysis/models/` へのリンク）を足して 16 個。`code_sha256` に入るので値が変わる（配り直してから記録する）。
 - **重みの選び方（`--model`、#63）**: `detector.py --model <名前>` はこのディレクトリの重みの名前（`m4-0038.npz`・`m4-t4mm-4.npz`）だけを受け、パスは受けない。既定は
-  `m4-0038.npz`（単独モードのユニットは `--model` を付けず、これを使う）。照合は `--expect-config`・`--expect-sha256` のまま（候補は 0053 の `R63-CONFIG`・`R63-MODEL` の値）。
+  `m4-0038.npz`。単独モードのユニットは 12/7 から `--model m4-t4mm-4.npz --variant h100m3`（R63 の候補、ホップ 100 ms、直近 3 窓の平均。docs/decisions/0057）を使う
+  （11/3〜12/7 は `--model` を付けず `m4-0038.npz`・ホップ 250 ms）。照合は `--expect-config`・`--expect-sha256` のまま（候補は 0053 の `R63-CONFIG`・`R63-MODEL` の値）。
   記録は `tools/record.py --unoq-detector --candidate r63`、採否は `tools/unoq_session_check.py --candidate r63`、再生モードの照合は
   `tools/unoq_replay_check.py --candidate r63` が同じ値を渡す（省けば M4 のまま）。
 - **起動**（人が直接打つのは照合だけ。記録は `tools/record.py --unoq-detector` が ssh で起動する）。BLAS のスレッドを 1 つにする 3 つの変数を `env` で渡し
@@ -241,6 +242,13 @@ UNO Q の時計は起動の後に進むことがある（10/13、ファイルの
 
   ```
   ssh arduino@unoq.local 'cd ~/zaitaku-mealpace-device && env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python3 -B detector.py --selftest --expect-config "set=mfe40 classifier=cnn seeds=0,1,2 hard_negative=none post=hyst threshold=- enter=0.85 exit=0.65 cap_s=none refractory_s=0.5" --expect-sha256 c786086f069c55c55b27eea860963c3c950c04b728fe65d52bc35a7a4a806d90'
+  ```
+
+  R63 の候補の重み（単独モードのユニットが使うもの、0057）の照合は `--model m4-t4mm-4.npz` と 0053 の `R63-CONFIG`・`R63-MODEL` の値で打つ
+  （`--selftest` は `--variant` を受けない。ホップと平均の数は重みの照合に関わらない）:
+
+  ```
+  ssh arduino@unoq.local 'cd ~/zaitaku-mealpace-device && env OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python3 -B detector.py --selftest --model m4-t4mm-4.npz --expect-config "set=mfe40 classifier=cnn seeds=0,1,2 hard_negative=none post=hyst threshold=- enter=0.85 exit=0.65 cap_s=none refractory_s=0.5 arch=t4mm" --expect-sha256 f4483423636ddeef00159e97245208e9ed6c454b41e27805171cce375a9d0a35'
   ```
 
   照合は `features_np_ref.npz` との差（1e-5）、im2col の新旧の差（乱数の重み、1e-6）、重みの sha256 と構成。違えば消灯のまま 2 で終わる。10/29 の結果: 参照 2.04e-08、
@@ -277,6 +285,23 @@ UNO Q の時計は起動の後に進むことがある（10/13、ファイルの
 
 電源投入から PC なしで、検出器がマトリクスに目安だけを出す。PC に何も送らず、UNO Q にファイルを書かず、journald には文だけを残す。
 ユニットは `device/unoq/zaitaku-detector.service`（`deploy-unoq` で `~/zaitaku-mealpace-device/` に配る）。
+
+- **今の構成（12/7〜、docs/decisions/0057）**: R63 の候補の重み `m4-t4mm-4.npz` と `--variant h100m3`（ホップ 100 ms、直近 3 窓の確率の平均、0.85/0.65、不応期 0.5 秒、
+  緑の保持 1900 ms）。`--expect-config`・`--expect-sha256` は 0053 の `R63-CONFIG`・`R63-MODEL` の値。11/3〜12/7 は `m4-0038.npz`・ホップ 250 ms（`--model`・`--variant` なし）。
+  journal では、**いちばん新しい起動の分だけ**を見て、始めの文の並びに次の行があることで構成を確かめる。`-b` は OS の起動からの全部を出すので、
+  同じ起動の間に構成を切り替えたときは前の構成の行も混ざる。次のように service の開始時刻で絞る:
+  `journalctl --user -u zaitaku-detector --since "$(systemctl --user show -p ExecMainStartTimestamp --value zaitaku-detector)" --no-pager -o cat`
+  - `detector: 重みの sha256: 一致（f4483423…）`（全桁が出る。m4-0038 なら `c786086f…`）
+  - `detector: 単独モードで始める（標準出力に行を出さない。code_sha256 先頭 12 桁 …）`
+  - その直後の `detector: 構成: --variant h100m3（ホップ 100 ms、直近 3 窓の平均、緑の保持 1900 ms）、重み m4-t4mm-4.npz`
+    （`--variant` の無い起動ではこの行は出ない）
+- **m4-0038・ホップ 250 ms への戻し方（0057）**:
+  1. PC: `device/unoq/zaitaku-detector.service` の ExecStart の行だけを、0057 に控えた前の行（`--model`・`--variant` なし、M4-CONFIG と `c786086f…` の sha256）に書き戻す
+     （`git revert` は使わない。`detector.py` は戻さない。`--variant` の無い起動は前と同じに動く）。急ぎでコミットを待てないときは、メインが PC の作業ツリーで書き戻して配り、
+     後でコミットする（人の了承を得てから）。
+  2. `systemctl --user stop zaitaku-detector` → `cmake --build build-unoq --target deploy-unoq` → `systemctl --user daemon-reload` → M4 の `--selftest`（上の「検出器」の 1 つ目の例）→ `start`。
+  3. 上の「いちばん新しい起動の分だけ」のコマンドの出力に、「構成: --variant」の行が無く、「重みの sha256: 一致（c786086f…）」があること。人がマトリクスの波線を見る。
+  - ドロップイン（`systemctl --user edit`）は使わない（`~/.config/systemd/user/` に普通のファイルができ、下の確かめ方の前提が変わる）。
 
 - **前提**: 0049 の MCU のスケッチ（約 2 秒の自律消灯）を書き込み済みであること。それより前の版では有効にしない。linger が有効（上の表）。
   `flock` に `-F`（`--no-fork`）があること（`flock --version`、`flock --help | grep -e --no-fork`。**無ければ有効にせず、plan を直す**）。

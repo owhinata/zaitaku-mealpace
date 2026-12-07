@@ -93,3 +93,9 @@ plan #53（PLAN-SHA `8d08124527bcf3e6`、Codex の plan レビュー 4 回・最
 - 長い時間（数時間）の単独モードでのメモリの伸び、電源の瞬断からの戻り。
 - (5)・(6) は PC の USB-C からの給電で行った（UGREEN のアダプタが PD の給電を兼ねるので、アダプタを外すと基板ごと止まるため）。モバイルバッテリーからの給電での (6) は行っていない。
 - アダプタを戻した後に `reset-failed`・`start` で手で戻す経路（実機では電源投入でユニットが自動で active になり波線が戻ったので、手で戻す経路は試していない。docs/unoq-setup.md の手順のまま）。
+
+## 追記（2026-12-07、Issue #63）: service の ExecStart を R63 の候補・`h100m3` に替えた
+
+人の決定（12/7）で、`zaitaku-detector.service` の ExecStart を `--model m4-t4mm-4.npz --variant h100m3` と 0053 の `R63-CONFIG`・`R63-MODEL` の値に替えた
+（docs/decisions/0057）。`detector.py` は `--variant h100m3` を `--live --standalone` でも受ける。決定 1〜5（単独モードの定義、消灯、常駐、排他、デプロイの照合）は変えない。
+決定 5 の「ユニットを直すのは重み・構成を替えたとき」に該当する。前の ExecStart（m4-0038・ホップ 250 ms）と戻し方は 0057 と docs/unoq-setup.md「自動起動」。

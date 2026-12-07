@@ -19,6 +19,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -1238,20 +1239,37 @@ class StandaloneTest(unittest.TestCase):
         lock = f"/usr/bin/flock -n -F -E 75 {record.UNOQ_LOCK_DIR} "
         self.assertTrue(start.startswith(lock), start)
         self.assertEqual(record.UNOQ_LOCK_BUSY, 75)
+        # 単独モードの既定は R63 の候補・h100m3（docs/decisions/0057）
         cfg = re.search(r'--expect-config "([^"]*)"', start).group(1)
-        self.assertEqual(cfg, fixed_eval.M4_CONFIG)
+        self.assertEqual(cfg, fixed_eval.R63_CONFIG)
+        r63_model = record.m4_model_fields(fixed_eval.R63_MODEL)
         sha = re.search(r"--expect-sha256 (\S+)", start).group(1)
-        self.assertEqual(
-            sha, record.m4_model_fields(fixed_eval.M4_MODEL)["sha256"]
-        )
+        self.assertEqual(sha, r63_model["sha256"])
+        model = re.search(r"--model (\S+)", start).group(1)
+        self.assertEqual(model, pathlib.PurePosixPath(r63_model["path"]).name)
+        self.assertEqual(model, "m4-t4mm-4.npz")
+        post = dict(p.split("=", 1) for p in fixed_eval.R63_POST.split())
+        variant = re.search(r"--variant (\S+)", start).group(1)
+        self.assertEqual(variant, post["variant"])
         args = start.split()
         self.assertIn("--live", args)
         self.assertIn("--standalone", args)
         self.assertIn("-B", args)
         self.assertNotIn("--feat", args)
         self.assertNotIn("--no-rpc", args)
-        # 単独モードの重みは既定の m4-0038.npz のまま（plan #63 の 0 節）
-        self.assertFalse(any(x.startswith("--model") for x in args))
+        self.assertNotIn("--trial", args)
+        # detector.py より後の引数（引用を外したもの）を parse_args にかける
+        argv = shlex.split(start)
+        rest = argv[[x.endswith("/detector.py") for x in argv].index(True) + 1 :]
+        a = detector.parse_args(rest)
+        self.assertEqual(
+            (a.live, a.standalone, a.variant, a.model, a.trial, a.no_rpc, a.feat),
+            (True, True, "h100m3", "m4-t4mm-4.npz", None, False, False),
+        )
+        self.assertEqual(
+            (a.expect_config, a.expect_sha256),
+            (detector.TRIAL_CONFIG, detector.TRIAL_SHA256),
+        )
         self.assertNotIn("ExecStartPre", keys)
         self.assertEqual(keys["After"], ["sound.target"])
         for k, v in (
