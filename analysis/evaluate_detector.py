@@ -428,23 +428,27 @@ def session_metrics(
         _stop(d.name, str(e))
 
 
-def _runs(positive_windows: Sequence[float]) -> list:
-    """evaluate.event_metrics と同じ塊の作り方（間隔 HOP_S × 1.5 以下）。"""
+def _runs(positive_windows: Sequence[float], *, hop_s: float | None = None) -> list:
+    """evaluate.event_metrics と同じ塊の作り方（間隔 HOP_S × 1.5 以下）。
+    hop_s（キーワード専用。None なら evaluate.HOP_S）は塊をまとめる間隔の元のホップ
+    （R63 の評価は 0.1。docs/decisions/0055 の D3）。"""
+    hop = evaluate.HOP_S if hop_s is None else hop_s
     runs: list = []
     for w in sorted(set(positive_windows)):
-        if runs and w - runs[-1][-1] <= evaluate.HOP_S * 1.5:
+        if runs and w - runs[-1][-1] <= hop * 1.5:
             runs[-1].append(w)
         else:
             runs.append([w])
     return runs
 
 
-def cough_linked(d: SessionData) -> dict:
+def cough_linked(d: SessionData, *, hop_s: float | None = None) -> dict:
     """誤検出の塊のうち、最初の窓の中心 − t_c が COUGH_LINK_S に入る c
-    がある塊（複数なら最も近い 1 つ）を「c に紐づく」とする。"""
+    がある塊（複数なら最も近い 1 つ）を「c に紐づく」とする。hop_s は _runs に渡す
+    （None なら evaluate.HOP_S）。"""
     fp_runs = [
         run
-        for run in _runs(d.positive_windows())
+        for run in _runs(d.positive_windows(), hop_s=hop_s)
         if any(not any(evaluate._hits(w, t) for t in d.swallows) for w in run)
     ]
     linked_c: set = set()
@@ -474,14 +478,20 @@ def mismatch_count(d: SessionData) -> int:
     return sum(1 for r in d.rows if r.positive != int(f32(r.prob) >= thr))
 
 
-def led_mismatch(d: SessionData) -> dict:
+def led_mismatch(d: SessionData, *, hold_ms: int | None = None) -> dict:
     """装置の led と、positive と window_t_ms から 0018 の規則で再計算した
     led（led_rule.py）が違う行。
     戻り値は装置の led の値 → 行数（不一致の行だけ）。書き込みを飛ばした窓（装置
-    が前の状態を送る）もここに現れる。"""
-    expected = led_rule.led_states(
-        [r.window_t_ms for r in d.rows], [r.positive for r in d.rows]
-    )
+    が前の状態を送る）もここに現れる。hold_ms（キーワード専用）は緑の保持。None
+    なら led_states（led_rule.GREEN_HOLD_MS）、値があれば led_rule.LedStepper(hold_ms=)
+    を先頭から回す（R63 の評価は 1900。docs/decisions/0055 の D5）。"""
+    if hold_ms is None:
+        expected = led_rule.led_states(
+            [r.window_t_ms for r in d.rows], [r.positive for r in d.rows]
+        )
+    else:
+        st = led_rule.LedStepper(hold_ms=hold_ms)
+        expected = [st.step(r.window_t_ms, r.positive) for r in d.rows]
     out: dict = {}
     for r, e in zip(d.rows, expected):
         if r.led != e:

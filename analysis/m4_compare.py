@@ -289,12 +289,17 @@ class Trainer:
         return self.score(model, d)
 
 
-def fp_runs(swallow_t: Sequence[float], pos_t: Sequence[float]) -> list:
-    """evaluate.event_metrics と同じ塊のうち、誤検出に数える塊（窓の開始時刻の並び）。"""
+def fp_runs(
+    swallow_t: Sequence[float], pos_t: Sequence[float], *, hop_s: float | None = None
+) -> list:
+    """evaluate.event_metrics と同じ塊のうち、誤検出に数える塊（窓の開始時刻の並び）。
+    hop_s（キーワード専用。None なら evaluate.HOP_S）は塊をまとめる間隔の元のホップ
+    （R63 の評価は 0.1。docs/decisions/0055 の D3）。"""
+    hop = evaluate.HOP_S if hop_s is None else hop_s
     pos = sorted(set(pos_t))
     runs: list = []
     for w in pos:
-        if runs and w - runs[-1][-1] <= evaluate.HOP_S * 1.5:
+        if runs and w - runs[-1][-1] <= hop * 1.5:
             runs[-1].append(w)
         else:
             runs.append([w])

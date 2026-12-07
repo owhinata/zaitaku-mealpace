@@ -1,23 +1,28 @@
 """r63_final_eval.py と fixed_eval.assert_r63_eval を合成データで確かめる（#63、
-docs/decisions/0053 の 6、plan #63 のステップ 7）。
+docs/decisions/0053 の 6、plan #63 のステップ 7。ホップ 0.1 秒の定義は
+docs/decisions/0055 の D1〜D8 と 6、plan #63 の評価の部の改訂の 8 節のステップ B）。
 
 実行: python -B -m unittest discover -s analysis -v
-test_m4_final_eval.py の作り方に合わせ、合成のリポジトリ（0037・0041・0053 の文、
+test_m4_final_eval.py の作り方に合わせ、合成のリポジトリ（0037・0041・0053・0055 の文、
 重みの代わりのファイル、DEPLOY_FILES）と root（評価側 1 本の合成のセッション）を
 一時フォルダに作る。fixed_eval.REPO_ROOT・R63_MODEL・評価側の R63_* の定数・
 train_eval._git を差し替える（このリポジトリの git・docs/log/・data/ は使わない）。
-評価側の定数は実物ではまだ None（0053 の仮の文）なので、埋めた後の値を差し込んで
-確かめる。候補の装置のセッション（candidate = r63）が data/raw に入ったときに、
+評価側のセッションは装置の h100m3（ホップ 100 ms、直近 3 窓の因果的な平均、緑の
+保持 1900 ms）の形で作る（m4_infer.Detector.step と同じ呼び方。device_rows100）。
+期間の検査の git log は合成の値を返す（r63_git）。評価側の定数は合成の値を差し込む。候補の装置のセッション（candidate = r63）が data/raw に入ったときに、
 split.py・m4_compare.list_train・r63_train.py・m4_final_eval.py・
 evaluate_detector.scan_root が誤って読まないことも確かめる。
 """
 
 from __future__ import annotations
-import builtins, contextlib, hashlib, io, json, os, tempfile, unittest
+import builtins, contextlib, hashlib, io, json, os, tempfile, types, unittest
 from pathlib import Path
 from unittest import mock
 
-import evaluate, features_np, fixed_eval, m4_compare as mc, m4_infer
+import numpy as np
+
+import evaluate, features_np, fixed_eval, led_rule, m4_compare as mc, m4_infer
+import postprocess
 import evaluate_detector as ed
 import m4_final_eval as mfe
 import r63_final_eval as rfe
@@ -46,6 +51,79 @@ ONE_NOTE = (
 FORBIDDEN = tm4.FORBIDDEN + ("約", "VE の代替", "risk")
 NUMBER_WORDS = tm4.NUMBER_WORDS
 EXTRA = fixed_eval.R63_TRAIN_EXTRA
+D55 = "docs/decisions/0055-hop-100ms-mean3-for-r63-eval.md"
+WINDOW_LINE = "R63-EVAL-WINDOW: from=2026-12-08T18:40+09:00 to=2026-12-10"
+COMMIT_TIME = "2026-12-08T18:25:20+09:00"  # 期間の行を入れたコミット（from より前）
+CFG = m4_infer.parse_config(fixed_eval.R63_CONFIG)
+
+# 装置の h100m3 の合成（0055 の 2。値はコードから作らずに書く）
+HOP100_MS = 100
+MEAN_N = 3
+HOLD_MS = 1900
+W0 = tm4.W0
+N100 = 1000  # 100 秒（窓の開始 1000〜100900 ms）
+# 陽性の塊（装置の positive の窓の開始 ms の [始め, 終わり]）。test_m4_final_eval の
+# BASE_RUNS・RICH_RUNS と同じ役割（範囲の前・c に紐づく・3 つの s・誤検出 1 つ、
+# RICH: 嚥下の直後の延び・直前・動作（n）・見逃しの近く）を 100 ms の格子に置いた
+RUNS100 = [
+    (2000, 2500),
+    (3300, 3700),
+    (19500, 20500),
+    (35000, 35500),
+    (49500, 50500),
+    (79500, 80500),
+    (59500, 61500),
+    (68000, 70000),
+    (85000, 85200),
+    (92000, 92200),
+]
+
+
+def window100(k: int) -> int:
+    return W0 + HOP100_MS * k
+
+
+def probs100(runs, n=N100) -> list:
+    """装置の positive が runs の [a, b] になる確率の列。直近 3 窓の平均は 3 つ目の
+    高い窓で 0.85 を超え（a）、高い窓が終わった次の窓（b）は平均 0.667 で 0.65 以上に
+    残る。なので高い窓は [a − 200, b − 100]。"""
+    out = []
+    for k in range(n):
+        w = window100(k)
+        hi = any(a - 200 <= w <= b - 100 for a, b in runs)
+        out.append(tm4.PROB_HIGH if hi else tm4.PROB_LOW)
+    return out
+
+
+def device_rows100(probs) -> list:
+    """装置（m4_infer.Detector.step、--variant h100m3）と同じ呼び方: 確率に直近 3 窓の
+    因果的な平均（CausalMean）→ PostStepper（hop_s 0.1、t = k × 0.1）→
+    LedStepper（保持 1900 ms）。prob の列は平均の前の値（.9g）。"""
+    mean = postprocess.CausalMean(MEAN_N)
+    st = postprocess.PostStepper(
+        CFG["enter"], CFG["exit"], CFG["cap_s"], CFG["refractory_s"], hop_s=0.1
+    )
+    led = led_rule.LedStepper(hold_ms=HOLD_MS)
+    rows = []
+    for k, p in enumerate(probs):
+        w = window100(k)
+        pos = int(st.step(mean.step(p), True, k * 0.1))
+        rows.append([str(w + 1000 + tm4.LAG), str(w), str(pos), f"{p:.9g}", str(led.step(w, pos))])
+    return rows
+
+
+def r63_git(commit_time=COMMIT_TIME, calls=None, **kw):
+    """tm4.fake_git に、期間の行を入れたコミットの git log（%cI）を足したもの。"""
+    base = tm4.fake_git(**kw)
+
+    def g(*args):
+        if args and args[0] == "log":
+            if calls is not None:
+                calls.append(args)
+            return commit_time if commit_time is None else commit_time + "\n"
+        return base(*args)
+
+    return g
 
 
 def filled(**over):
@@ -82,6 +160,25 @@ def r63_events(conv=True, rich=True, c=True) -> list:
     return sorted(ev, key=lambda e: e[0])
 
 
+def r63_header(model_sha: str, code: str) -> dict:
+    """detector.py の H 行（--live --feat --no-rpc --variant h100m3）の形。"""
+    return {
+        "fw": "unoq-detector",
+        "m4_config": fixed_eval.R63_CONFIG,
+        "model_sha256": model_sha,
+        "code_sha256": code,
+        "window_ms": 1000,
+        "hop_ms": 100,
+        "input": "live",
+        "rpc": False,
+        "feature_set": features_np.FEAT82_SET,
+        "feature_names": list(features_np.FEAT82_NAMES),
+        "variant": "h100m3",
+        "mean_n": 3,
+        "led_hold_ms": 1900,
+    }
+
+
 def r63_meta(model_sha: str, code: str, cond="meal") -> dict:
     return {
         "subject": "self",
@@ -92,14 +189,17 @@ def r63_meta(model_sha: str, code: str, cond="meal") -> dict:
         "notes": "",
         "fw": "unoq-detector",
         "window_ms": 1000,
-        "hop_ms": 250,
+        "hop_ms": 100,
+        "variant": "h100m3",
+        "mean_n": 3,
+        "led_hold_ms": 1900,
         "m4_config": fixed_eval.R63_CONFIG,
         "model": {"path": "m4-t4mm-4.npz", "sha256": model_sha},
         "candidate": "r63",
         "feature_set": features_np.FEAT82_SET,
         "feature_names": list(features_np.FEAT82_NAMES),
         "rpc": False,
-        "unoq_detector": {"header": {"code_sha256": code}, "end": None},
+        "unoq_detector": {"header": r63_header(model_sha, code), "end": None},
         "marker_offset_shift_max_ms": 3,
     }
 
@@ -114,20 +214,26 @@ def write_r63_session(
     meta_over=None,
     detect_edit=None,
     cond="meal",
+    header_over=None,
+    rows=None,
 ) -> Path:
     d = root / name
     d.mkdir(exist_ok=True)
     meta = r63_meta(model_sha, code, cond)
     meta.update(meta_over or {})
+    for k, v in (header_over or {}).items():
+        if v is None:
+            meta["unoq_detector"]["header"].pop(k, None)
+        else:
+            meta["unoq_detector"]["header"][k] = v
     (d / "meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
     tm4.write_csv(
         d / "events.csv",
         ["t_ms", "label", "note"],
         [[str(t), lb, nt] for t, lb, nt in (events or r63_events())],
     )
-    rows = tm4.device_rows(
-        probs if probs is not None else tm4.probs_for(tm4.BASE_RUNS + tm4.RICH_RUNS)
-    )
+    if rows is None:
+        rows = device_rows100(probs if probs is not None else probs100(RUNS100))
     if detect_edit:
         detect_edit(rows)
     tm4.write_csv(d / "detect.csv", ["t_ms", "window_t_ms", "positive", "prob", "led"], rows)
@@ -175,19 +281,27 @@ class Case(unittest.TestCase):
         with patched(pairs if pairs is not None else self.const):
             return "# 0053（合成）\n\n```\n" + "\n".join(fixed_eval.r63_expected_lines()) + "\n```\n"
 
-    def write_decisions(self, repo, d37=None, d41=None, d53=None) -> None:
+    def write_decisions(self, repo, d37=None, d41=None, d53=None, d55=None) -> None:
         if d37 is None:
             d37 = "```\n" + "\n".join(fixed_eval.m4_expected_lines()) + "\n```\n"
         if d41 is None:
             d41 = f"```\n{tm4.PROC_LINE}\n```\n"
         if d53 is None:
             d53 = self.d53_text()
+        if d55 is None:
+            d55 = "# 0055（合成）\n"
         for rel, text in (
             (fixed_eval.M4_DECISION, d37),
             (mfe.PROC_DECISION, d41),
             (fixed_eval.R63_DECISION, d53),
+            (D55, d55),
         ):
-            (repo / rel).write_text(text, encoding="utf-8")
+            p = repo / rel
+            if text is False:
+                if p.exists():
+                    p.unlink()
+            else:
+                p.write_text(text, encoding="utf-8")
 
     def write_session(self, **kw) -> Path:
         return write_r63_session(self.root, NAME, self.model_sha, self.code, **kw)
@@ -196,7 +310,7 @@ class Case(unittest.TestCase):
         return patched(
             [
                 (fixed_eval, "REPO_ROOT", self.repo),
-                (train_eval, "_git", git or tm4.fake_git()),
+                (train_eval, "_git", git or r63_git()),
                 (rfe, "_now", lambda: NOW),
                 *(self.const if const is None else const),
                 *extra,
@@ -260,8 +374,8 @@ class R1PreflightTest(Case):
         self.check_stop("M4-EVAL-PROC の値と一致しません", const=c)
 
     def test_git(self):
-        self.check_stop("未コミットの変更", git=tm4.fake_git(tracked=" M analysis/x.py\n"))
-        self.check_stop("未追跡", git=tm4.fake_git(paths="?? analysis/new.py\n"))
+        self.check_stop("未コミットの変更", git=r63_git(tracked=" M analysis/x.py\n"))
+        self.check_stop("未追跡", git=r63_git(paths="?? analysis/new.py\n"))
 
     def test_decisions(self):
         cases = [
@@ -275,7 +389,10 @@ class R1PreflightTest(Case):
                 self.write_decisions(self.repo, **kw)
                 self.check_stop(want)
                 self.write_decisions(self.repo)
-        self.check_stop("追跡されていません", git=tm4.fake_git(untracked=[fixed_eval.R63_DECISION]))
+        self.check_stop("追跡されていません", git=r63_git(untracked=[fixed_eval.R63_DECISION]))
+        self.check_stop("追跡されていません", git=r63_git(untracked=[D55]))
+        self.write_decisions(self.repo, d55=False)
+        self.check_stop("0055")
 
     def test_names_must_match_exactly(self):
         for names in ([], [NAME, NAME], ["20261209-190000_self_meal"], [NAME, "20261209-190000_self_meal"]):
@@ -338,7 +455,7 @@ class R2MarkerTest(Case):
         self.assertEqual(lines[0], rfe.MARKER_HEAD)
         self.assertEqual(lines[1], f"started: {NOW.isoformat(timespec='seconds')}")
         self.assertEqual(lines[2], f"commit: {HEAD}")
-        self.assertEqual(lines[3], "decisions: 0037 0041 0053")
+        self.assertEqual(lines[3], "decisions: 0037 0041 0053 0055")
         self.assertEqual(lines[4], f"command: python analysis/r63_final_eval.py data/raw {NAME}")
         self.assertEqual(lines[5], f"sessions: {NAME}")
         for w in NUMBER_WORDS + ("満たす", "回/分"):
@@ -426,10 +543,10 @@ class R3AfterMarkerTest(Case):
         def drop(rows):
             del rows[50]
 
-        self.check("隣との差が 250 ms ではない", detect_edit=drop)
+        self.check("隣との差が 100 ms ではない", detect_edit=drop)
 
     def test_breakdown_mismatch_stops(self):
-        code, out, err = self.run_entry(extra=[(mc, "fp_runs", lambda s, p: [])])
+        code, out, err = self.run_entry(extra=[(mc, "fp_runs", lambda s, p, **kw: [])])
         self.assertEqual(code, 1)
         self.assertIn("誤検出の内訳の合計", err)
         self.assert_no_numbers(out)
@@ -463,8 +580,8 @@ class R4NumbersTest(Case):
             {"after": 1, "before": 1, "motion": 2, "meal_conv": 2, "meal_quiet": 0, "other": 0},
         )
         self.assertEqual((p["missed"], p["missed_near"]), (2, 1))
-        self.assertEqual(r.session.n_before, 8)
-        self.assertEqual(r.all_windows, tm4.N_WIN - 8)
+        self.assertEqual(r.session.n_before, 20)  # 1000〜2900 ms の窓（100 ms ごと）
+        self.assertEqual(r.all_windows, N100 - 20)
         self.assertEqual(
             {k: r.agree[k] for k in ("dev1_pc0", "dev0_pc1", "led_stepper", "led_states")},
             {"dev1_pc0": 0, "dev0_pc1": 0, "led_stepper": 0, "led_states": 0},
@@ -525,11 +642,11 @@ class R5ReportTest(Case):
         self.assertNotIn("合算", out.replace("回数の合算", ""))
 
     def test_report_meets(self):
-        n = 2000  # 500 秒。誤検出なし
+        n = 2000  # 200 秒。誤検出なし
         runs = [(19500, 20500), (49500, 50500), (79500, 80500)]
         self.write_session(
             events=r63_events(conv=False, rich=False, c=False),
-            probs=tm4.probs_for(runs, n=n),
+            probs=probs100(runs, n=n),
         )
         code, out, err = self.run_entry()
         self.assertEqual(code, 0, err)
@@ -812,6 +929,382 @@ class R9cR63EntryIgnoresOthers(Case):
         self.assertEqual(code, 0, err)
         opened = [e[1] for e in log if e[0] == "open"]
         self.assertTrue(all(o.startswith(NAME + "/") for o in opened))
+
+# --- ステップ B（docs/decisions/0055）: 期間・D7・D3・D5・D8 ---
+
+
+class R10PeriodTest(Case):
+    """0055 の 6 の 2・3: 期間の行を入れたコミットの時刻 < from ≤ セッションの始まり、
+    日が to 以下。印の前に git とフォルダ名だけで止まる（評価側を開かない）。"""
+
+    check_stop = R1PreflightTest.check_stop
+
+    def test_git_log_command(self):
+        calls: list = []
+        code, out, err = self.run_entry(git=r63_git(calls=calls))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(
+            calls,
+            [("log", "-1", "--format=%cI", f"-S{WINDOW_LINE}", "--", fixed_eval.R63_DECISION)],
+        )
+        self.assertIn(f"`{WINDOW_LINE}`", out)
+
+    def test_commit_time_must_be_before_from(self):
+        for t in ("2026-12-08T18:40:00+09:00", "2026-12-08T18:40:01+09:00", "2026-12-09T09:00:00+09:00"):
+            with self.subTest(t=t):
+                self.check_stop("from 以降", git=r63_git(commit_time=t))
+        # 1 秒前なら通る
+        self.assertEqual(self.run_entry(git=r63_git(commit_time="2026-12-08T18:39:59+09:00"))[0], 0)
+
+    def test_commit_time_timezone(self):
+        # 時差つきで比べる: UTC の 10:00 は +09:00 の 19:00（from より後）。文字列や
+        # 時差を捨てた比べ方なら通ってしまう
+        self.check_stop("from 以降", git=r63_git(commit_time="2026-12-08T10:00:00+00:00"))
+        self.check_stop("from 以降", git=r63_git(commit_time="2026-12-08T04:40:00-05:00"))
+        self.check_stop("時差がありません", git=r63_git(commit_time="2026-12-08T18:00:00"))
+        self.check_stop("読めません", git=r63_git(commit_time="yesterday"))
+        # UTC の 09:30 は +09:00 の 18:30（from より前）
+        self.assertEqual(self.run_entry(git=r63_git(commit_time="2026-12-08T09:30:00+00:00"))[0], 0)
+
+    def test_commit_not_found_or_git_fails(self):
+        self.check_stop("見つかりません", git=r63_git(commit_time=""))
+        self.check_stop("git log", git=r63_git(commit_time=None))
+
+    def test_eval_tz_must_be_jst(self):
+        c = self.const + [(fixed_eval, "R63_EVAL_TZ", "+00:00")]
+        self.write_decisions(self.repo, d53=self.d53_text(c))
+        self.check_stop("R63_EVAL_TZ", const=c)
+
+    def test_session_before_from(self):
+        # 同じ日でも from（18:40）より前に始めた meal は評価側にしない
+        for name in ("20261208-183959_self_meal", "20261208-090000_self_meal"):
+            with self.subTest(name=name):
+                c = self.const + [(fixed_eval, "R63_EXPECTED_EVAL", (name,))]
+                self.write_decisions(self.repo, d53=self.d53_text(c))
+                write_r63_session(self.root, name, self.model_sha, self.code)
+                self.check_stop("期間", names=(name,), const=c)
+        name = "20261208-184000_self_meal"  # ちょうど from は通る
+        c = self.const + [(fixed_eval, "R63_EXPECTED_EVAL", (name,))]
+        self.write_decisions(self.repo, d53=self.d53_text(c))
+        write_r63_session(self.root, name, self.model_sha, self.code)
+        self.assertEqual(self.run_entry(names=(name,), const=c)[0], 0)
+
+    def test_session_after_to(self):
+        name = "20261211-000000_self_meal"
+        c = self.const + [(fixed_eval, "R63_EXPECTED_EVAL", (name,))]
+        self.write_decisions(self.repo, d53=self.d53_text(c))
+        write_r63_session(self.root, name, self.model_sha, self.code)
+        self.check_stop("窓", names=(name,), const=c)  # assert_r63_eval の日の検査
+        # check_period だけでも止まる（to の日の終わりまで）
+        with self.env(const=c):
+            with self.assertRaises(rfe.Stop) as cm:
+                rfe.check_period([name])
+            self.assertIn("期間", str(cm.exception))
+            with self.assertRaises(rfe.Stop):
+                rfe.check_period(["20261211-000000"])
+            rfe.check_period(["20261210-235959_self_meal"])
+
+    def test_post_pending_or_wrong(self):
+        c = self.const + [(fixed_eval, "R63_POST", None)]
+        self.write_decisions(self.repo, d53=self.d53_text(c))
+        self.check_stop("R63_POST", const=c)
+        for bad in (
+            "variant=h100m2 hop_ms=100 mean=causal mean_n=2 led_hold_ms=1900",
+            "variant=h100m3 hop_ms=250 mean=causal mean_n=3 led_hold_ms=1900",
+            "variant=h100m3 hop_ms=100 mean=causal mean_n=3 led_hold_ms=1750",
+            "variant=h100m3 hop_ms=100",
+        ):
+            with self.subTest(bad=bad):
+                c = self.const + [(fixed_eval, "R63_POST", bad)]
+                self.write_decisions(self.repo, d53=self.d53_text(c))
+                self.check_stop("R63_POST", const=c)
+
+
+class R11RecordTest(Case):
+    """0055 の D7: meta.json と H 行の照合、detect.csv の隣の窓の差 100 ms。印の後、
+    数字を出さずに止まる。"""
+
+    check = R3AfterMarkerTest.check
+
+    def test_meta_fields(self):
+        cases = [
+            (dict(hop_ms=250), "キー hop_ms"),
+            (dict(hop_ms=100.5), "キー hop_ms"),
+            (dict(hop_ms=None), "キー hop_ms"),
+            (dict(variant="h100m2"), "キー variant"),
+            (dict(variant=None), "キー variant"),
+            (dict(mean_n=1), "キー mean_n"),
+            (dict(mean_n=True), "キー mean_n"),
+            (dict(led_hold_ms=1750), "キー led_hold_ms"),
+            (dict(candidate=None), "キー candidate"),
+            (dict(m4_config=fixed_eval.M4_CONFIG), "キー m4_config"),
+            (dict(model={"path": "m4-t4mm-4.npz", "sha256": "0" * 64}), "キー model.sha256"),
+            (dict(rpc=True), "キー rpc"),
+            (dict(feature_names=list(features_np.FEAT82_NAMES)[:81]), "キー feature_names"),
+            (dict(unoq_detector={"header": None, "end": None}), "キー unoq_detector.header"),
+        ]
+        for over, want in cases:
+            with self.subTest(want=want, over=over):
+                self.setUp()
+                self.check(want, meta_over=over)
+
+    def test_header_fields(self):
+        cases = [
+            (dict(hop_ms=250), "header.hop_ms"),
+            (dict(hop_ms=None), "header.hop_ms"),
+            (dict(variant="h100m2"), "header.variant"),
+            (dict(variant=None), "header.variant"),
+            (dict(mean_n=2), "header.mean_n"),
+            (dict(led_hold_ms=1750), "header.led_hold_ms"),
+            (dict(m4_config=fixed_eval.M4_CONFIG), "header.m4_config"),
+            (dict(model_sha256="0" * 64), "header.model_sha256"),
+            (dict(rpc=True), "header.rpc"),
+            (dict(feature_set="x"), "header.feature_set"),
+            (dict(feature_names=None), "header.feature_names"),
+            (dict(code_sha256="f" * 64), "header.code_sha256"),
+        ]
+        for over, want in cases:
+            with self.subTest(want=want, over=over):
+                self.setUp()
+                self.check(want, header_over=over)
+
+    def test_hop250_session(self):
+        # 0.25 秒の装置のセッション（M4 の形。meta.json も H 行も 250、窓の差も 250 ms）
+        rows = tm4.device_rows(tm4.probs_for(tm4.BASE_RUNS))
+        self.check(
+            "キー hop_ms",
+            rows=rows,
+            meta_over=dict(hop_ms=250),
+            header_over=dict(hop_ms=250, variant=None, mean_n=None, led_hold_ms=None),
+        )
+
+    def test_spacing_must_be_100ms(self):
+        # meta.json と H 行は 100 でも、窓の差が 100 ms でなければ止まる
+        self.check("隣との差が 100 ms ではない", rows=tm4.device_rows(tm4.probs_for(tm4.BASE_RUNS)))
+        self.setUp()
+
+        def skew(rows):
+            rows[300][1] = str(int(rows[300][1]) + 1)
+
+        self.check("隣との差が 100 ms ではない", detect_edit=skew)
+
+
+class R12RunsD3Test(Case):
+    """0055 の D3: 0.15 秒と 0.375 秒で作った塊の集合が違えば、数字を出さずに止まる。"""
+
+    def k(self, w: int) -> int:
+        return (w - W0) // HOP100_MS
+
+    def test_gap_between_015_and_0375_stops(self):
+        for gap in ((35200,), (35200, 35300)):  # 0.2 秒・0.3 秒の隙間
+            with self.subTest(gap=gap):
+                self.setUp()
+
+                def hole(rows, gap=gap):
+                    for w in gap:
+                        rows[self.k(w)][2] = "0"
+
+                R3AfterMarkerTest.check(self, "0.15 秒と 0.375 秒で違う", detect_edit=hole)
+
+    def test_wide_gap_is_two_runs_in_both(self):
+        # 0.4 秒の隙間（0.375 秒より広い）は、どちらの間隔でも 2 つの塊で止まらない
+        def hole(rows):
+            for w in (35100, 35200, 35300):
+                rows[self.k(w)][2] = "0"
+
+        self.write_session(detect_edit=hole)
+        sink: list = []
+        code, out, err = self.run_entry(sink=sink)
+        self.assertEqual(code, 0, err)
+        d3 = sink[0].runs_d3
+        self.assertEqual(d3["diff"], 0)
+        self.assertEqual(d3["runs_015"], d3["runs_0375"])
+
+    def test_run_keys(self):
+        w = [1.0, 1.1, 1.2, 1.5, 1.6, 2.2]
+        self.assertEqual(rfe.run_keys(w, 0.1), {(1.0, 1.2), (1.5, 1.6), (2.2, 2.2)})
+        self.assertEqual(rfe.run_keys(w, 0.25), {(1.0, 1.6), (2.2, 2.2)})
+        with self.assertRaises(rfe.Stop):
+            rfe.check_runs("x", w, "陽性の窓")
+        self.assertEqual(
+            rfe.check_runs("x", [1.0, 1.1, 1.7], "陽性の窓"),
+            {"runs_015": 2, "runs_0375": 2, "diff": 0},
+        )
+
+    def test_counts_and_lengths_at_100ms(self):
+        sink: list = []
+        code, out, err = self.run_entry(sink=sink)
+        self.assertEqual(code, 0, err)
+        r = sink[0]
+        # 範囲の内の塊は 9 個（2000〜2500 は o start の前）
+        self.assertEqual(r.runs_d3, {"runs_015": 9, "runs_0375": 9, "diff": 0})
+        # D6: 塊の長さ = 窓の数 × 0.1 秒（例: 19500〜20500 は 11 窓で 1.1 秒）
+        self.assertIn(round(11 * 0.1, 6), [round(x, 6) for x in r.parts["len_with_s"]])
+        self.assertIn(round(3 * 0.1, 6), [round(x, 6) for x in r.parts["len_fp"]])
+        self.assertEqual(r.parts["cough"]["linked_runs"], 1)
+
+
+def _sess(probs, rows=None, name="x"):
+    """agreement に渡す最小の形（rows と name。led_mismatch も rows だけを読む）。"""
+    rows = rows if rows is not None else device_rows100(probs)
+    return types.SimpleNamespace(
+        name=name,
+        rows=[
+            mfe.DetectRow(
+                t_ms=int(r[0]), window_t_ms=int(r[1]), positive=int(r[2]), prob=float(r[3]), led=int(r[4])
+            )
+            for r in rows
+        ],
+    )
+
+
+class R13AgreementD5Test(unittest.TestCase):
+    """0055 の D5: 平均の後の値で PostStepper(hop_s=0.1) と post_mask(hop_s=0.1)、
+    装置の positive・led との不一致、丸めの候補（平均の後の値）。"""
+
+    KW = dict(hop_s=0.1, mean_n=3, led_hold_ms=1900)
+
+    def test_device_rows_agree(self):
+        full = _sess(probs100(RUNS100))
+        a = mfe.agreement(full, CFG, **self.KW)
+        self.assertEqual(
+            a,
+            {"windows": N100, "dev1_pc0": 0, "dev0_pc1": 0, "round_candidates": 0, "led_stepper": 0, "led_states": 0},
+        )
+        # 平均を当てない・保持が既定（1750）の再計算なら合わない（平均と保持が効いている）
+        b = mfe.agreement(full, CFG, hop_s=0.1, mean_n=1, led_hold_ms=1900)
+        self.assertGreater(b["dev0_pc1"], 0)
+
+    def test_led_hold_1900(self):
+        # 陽性の窓の 1800 ms 後は、保持 1900 ms で緑・1750 ms で黄
+        full = _sess(probs100([(20000, 20100)]))
+        self.assertEqual(mfe.agreement(full, CFG, **self.KW)["led_stepper"], 0)
+        a = mfe.agreement(full, CFG, hop_s=0.1, mean_n=3)  # 保持は既定
+        self.assertEqual(a["led_stepper"], 2)  # 最後の陽性（20100）の 1800・1900 ms 後の 2 窓
+        self.assertEqual(a["led_states"], 2)
+
+    def test_device_mismatch_is_counted_not_stopped(self):
+        rows = device_rows100(probs100(RUNS100))
+        k = (35600 - W0) // HOP100_MS  # 塊の終わりの次の窓を装置だけ 1 に
+        rows[k][2] = "1"
+        a = mfe.agreement(_sess(None, rows), CFG, **self.KW)
+        self.assertEqual((a["dev1_pc0"], a["dev0_pc1"]), (1, 0))
+
+    def test_round_candidates_use_mean(self):
+        probs = [tm4.PROB_LOW] * 50
+        probs[10] = 0.85  # 平均の前の値だけが 0.85（平均の後は 0.85 から遠い）
+        probs[30:33] = [0.9, 0.9, 0.75]  # 平均の後の値が 0.85（平均の前の値はどれも遠い）
+        full = _sess(probs)
+        q = postprocess.causal_mean([r.prob for r in full.rows], 3)
+        want = int(np.sum((np.abs(q - 0.85) <= 1e-8) | (np.abs(q - 0.65) <= 1e-8)))
+        self.assertEqual(want, 1)
+        self.assertEqual(mfe.agreement(full, CFG, **self.KW)["round_candidates"], 1)
+        # 平均を当てない（M4 の既定の数え方）なら、平均の前の値の 0.85 を数える
+        self.assertEqual(mfe.agreement(full, CFG, hop_s=0.1, led_hold_ms=1900)["round_candidates"], 1)
+        self.assertEqual(
+            mfe.agreement(_sess([tm4.PROB_LOW] * 50 + [0.9, 0.9, 0.75]), CFG, hop_s=0.1, led_hold_ms=1900)[
+                "round_candidates"
+            ],
+            0,
+        )
+
+    def test_stepper_and_mask_differ_stops(self):
+        full = _sess(probs100(RUNS100))
+        real = postprocess.post_mask
+
+        def flipped(*a, **kw):
+            m = np.array(real(*a, **kw))
+            m[500] = not m[500]
+            return m
+
+        with mock.patch.object(postprocess, "post_mask", flipped):
+            with self.assertRaises(mfe.Stop) as cm:
+                mfe.agreement(full, CFG, **self.KW)
+        self.assertIn("PostStepper と post_mask", str(cm.exception))
+
+    def test_grid_is_hop_s(self):
+        # post_mask と PostStepper に hop_s=0.1 を渡している（渡さなければ格子の検査で落ちる）
+        full = _sess(probs100(RUNS100))
+        with self.assertRaises(ValueError):
+            postprocess.post_mask(
+                [r.prob for r in full.rows], [True] * N100, [k * 0.1 for k in range(N100)],
+                CFG["enter"], CFG["exit"], CFG["cap_s"], CFG["refractory_s"],
+            )
+        mfe.agreement(full, CFG, **self.KW)
+
+
+class R14EntryD5Test(Case):
+    """入口で D5 の止まり方（PostStepper と post_mask が違えば数字を出さない）。"""
+
+    def test_mask_mismatch_stops_entry(self):
+        real = postprocess.post_mask
+
+        def flipped(*a, **kw):
+            m = np.array(real(*a, **kw))
+            m[0] = not m[0]
+            return m
+
+        code, out, err = self.run_entry(extra=[(postprocess, "post_mask", flipped)])
+        self.assertEqual(code, 1)
+        self.assertIn("PostStepper と post_mask", err)
+        self.assert_no_numbers(out)
+        self.assertNotIn(rfe.COMPLETE_LINE, out)
+        self.assertTrue(self.marker.is_file())
+
+    def test_entry_passes_hop_mean_hold(self):
+        seen: dict = {}
+        real_ag, real_bd, real_ls = mfe.agreement, mfe.breakdown, mfe.load_session
+
+        def ag(full, cfg, **kw):
+            seen["agreement"] = kw
+            return real_ag(full, cfg, **kw)
+
+        def bd(d, info, m, **kw):
+            seen["breakdown"] = kw
+            return real_bd(d, info, m, **kw)
+
+        def ls(d, meta, ev, **kw):
+            seen["load_session"] = kw
+            return real_ls(d, meta, ev, **kw)
+
+        code, out, err = self.run_entry(
+            extra=[(mfe, "agreement", ag), (mfe, "breakdown", bd), (mfe, "load_session", ls)]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(seen["agreement"], dict(hop_s=0.1, mean_n=3, led_hold_ms=1900))
+        self.assertEqual(seen["breakdown"], dict(hop_s=0.1))
+        self.assertEqual(seen["load_session"], dict(hop_ms=100))
+
+
+class R15ReportD8Test(Case):
+    """0055 の D8: 0053 の 6.3 の報告に、D3 の差（0）、M4 と並べる表のホップの行、
+    「ホップが M2・M4（0.25 秒）と違う」の 1 行、D1 の注記を足す。"""
+
+    def test_report_lines(self):
+        code, out, err = self.run_entry()
+        self.assertEqual(code, 0, err)
+        self.assertIn("窓 1.0 秒 / ホップ 0.1 秒", out)
+        self.assertRegex(out, r"0\.15 秒以下でまとめた塊 9 個、0\.375 秒以下でまとめた塊 9 個、塊の集合の差 0")
+        self.assertIn("| ホップ | 0.25 秒 | 0.1 秒（`h100m3`", out)
+        self.assertEqual(out.count("ホップが M2・M4（0.25 秒）と違う"), 1)
+        self.assertIn("中心が入りうる窓は 20 個（ホップ 0.25 秒では 8 個）", out)
+        self.assertIn("窓の数 × 0.1 秒", out)
+        self.assertIn("`R63-POST: variant=h100m3 hop_ms=100 mean=causal mean_n=3 led_hold_ms=1900`", out)
+        self.assertIn(D55, out)
+        self.assertIn("LedStepper(hold_ms=1900)", out)
+        self.assertIn("PostStepper(hop_s=0.1)", out)
+        self.assertNotIn("0.25)", out)  # k × 0.25 の書き残しが無い
+        self.assertNotIn("× 0.25 秒", out)
+        # 0053 の 6.3 の項目（満たす / 満たさない、1 本の注記、混同行列、一覧、常時陽性、切り分け、一致）
+        for h in ("満たさない", ONE_NOTE, "| 嚥下 | TP 5 | FN 2 |", f"評価に使ったセッション: {NAME}",
+                  "常時陽性の場合", "## 届かなかった場合の切り分け", "## 装置と PC の一致"):
+            self.assertIn(h, out)
+        self.assert_clean(out, err)
+        for w in ("誤嚥検出", "risk score", "達成", "約"):
+            self.assertNotIn(w, out)
+        for line in out.splitlines():
+            if "LED" in line:
+                self.assertIn("目安", line)
 
 
 if __name__ == "__main__":

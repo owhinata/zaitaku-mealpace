@@ -523,8 +523,11 @@ def load_events(session_dir: Path) -> Events:
     )
 
 
-def load_detect(session_dir: Path) -> list:
-    """7.4 の 3（detect.csv）と 4（窓の間隔）。値を出さない読み込み。"""
+def load_detect(session_dir: Path, *, hop_ms: int | None = None) -> list:
+    """7.4 の 3（detect.csv）と 4（窓の間隔）。値を出さない読み込み。hop_ms
+    （キーワード専用。None なら HOP_MS）は隣の窓の差（R63 の評価は 100。
+    docs/decisions/0055 の D7）。"""
+    hop = HOP_MS if hop_ms is None else hop_ms
     name, fname = session_dir.name, "detect.csv"
     path = session_dir / fname
     if not path.is_file():
@@ -567,9 +570,9 @@ def load_detect(session_dir: Path) -> list:
         [r.window_t_ms for r in rows],
     )
     for i in range(1, len(rows)):
-        if rows[i].window_t_ms - rows[i - 1].window_t_ms != HOP_MS:
+        if rows[i].window_t_ms - rows[i - 1].window_t_ms != hop:
             raise Stop(
-                f"{_where(name, fname, lines[i], 'window_t_ms')}: 隣との差が {HOP_MS} ms ではない"
+                f"{_where(name, fname, lines[i], 'window_t_ms')}: 隣との差が {hop} ms ではない"
             )
     return rows
 
@@ -629,10 +632,13 @@ def range_info(ev: Events, o_start_ms: int):
     )
 
 
-def load_session(session_dir: Path, meta: dict, ev: Events) -> Loaded:
-    """7.4 の 3〜5（o start の残りの条件と範囲の内の SessionData）。"""
+def load_session(
+    session_dir: Path, meta: dict, ev: Events, *, hop_ms: int | None = None
+) -> Loaded:
+    """7.4 の 3〜5（o start の残りの条件と範囲の内の SessionData）。hop_ms は
+    load_detect に渡す（None なら HOP_MS）。"""
     name = session_dir.name
-    rows = load_detect(session_dir)
+    rows = load_detect(session_dir, hop_ms=hop_ms)
     feat_t, feat_w = load_feat_times(session_dir)
     detect_w = {r.window_t_ms for r in rows}
     if not set(feat_w) <= detect_w:
@@ -683,13 +689,29 @@ def load_session(session_dir: Path, meta: dict, ev: Events) -> Loaded:
 # --- 7.4 の 5・6: 数え方（数字は 7.5 まで出さない） ---
 
 
-def agreement(full: SessionData, cfg: dict) -> dict:
+def agreement(
+    full: SessionData,
+    cfg: dict,
+    *,
+    hop_s: float | None = None,
+    mean_n: int = 1,
+    led_hold_ms: int | None = None,
+) -> dict:
     """5.2。全窓で PostStepper を窓ごとに回した出力と post_mask の一括の出力を
-    作り、一致しなければ止める。装置の positive・led との不一致を数える。"""
+    作り、一致しなければ止める。装置の positive・led との不一致を数える。
+
+    キーワード専用の引数（既定は M4 の値）: hop_s は格子（t = k × hop_s。None なら
+    m4_infer.HOP_S）、mean_n は後処理の前の直近 mean_n 窓の因果的な平均
+    （postprocess.causal_mean。1 なら平均しない）、led_hold_ms は緑の保持（None なら
+    led_rule の既定）。R63 の評価は 0.1・3・1900（docs/decisions/0055 の D5）。
+    丸めの候補は後処理に渡す値（平均の後の値）で数える。"""
     prob = [r.prob for r in full.rows]
-    t = [k * m4_infer.HOP_S for k in range(len(prob))]
+    if mean_n != 1:
+        prob = [float(q) for q in postprocess.causal_mean(prob, mean_n)]
+    hop = m4_infer.HOP_S if hop_s is None else hop_s
+    t = [k * hop for k in range(len(prob))]
     st = postprocess.PostStepper(
-        cfg["enter"], cfg["exit"], cfg["cap_s"], cfg["refractory_s"]
+        cfg["enter"], cfg["exit"], cfg["cap_s"], cfg["refractory_s"], hop_s=hop
     )
     step = [bool(st.step(p, True, tk)) for p, tk in zip(prob, t)]
     mask = postprocess.post_mask(
@@ -700,6 +722,7 @@ def agreement(full: SessionData, cfg: dict) -> dict:
         cfg["exit"],
         cfg["cap_s"],
         cfg["refractory_s"],
+        hop_s=hop,
     )
     if len(mask) != len(step) or any(bool(m) != s for m, s in zip(mask, step)):
         raise Stop(
@@ -715,12 +738,16 @@ def agreement(full: SessionData, cfg: dict) -> dict:
         if abs(p - cfg["enter"]) <= ROUND_TOL
         or abs(p - cfg["exit"]) <= ROUND_TOL
     )
-    led_st = led_rule.LedStepper()
+    led_st = (
+        led_rule.LedStepper()
+        if led_hold_ms is None
+        else led_rule.LedStepper(hold_ms=led_hold_ms)
+    )
     led_step = [led_st.step(r.window_t_ms, r.positive) for r in full.rows]
     led_step_mismatch = sum(
         1 for r, e in zip(full.rows, led_step) if r.led != e
     )
-    led_states_mismatch = sum(ed.led_mismatch(full).values())
+    led_states_mismatch = sum(ed.led_mismatch(full, hold_ms=led_hold_ms).values())
     return {
         "windows": len(prob),
         "dev1_pc0": dev1_pc0,
@@ -731,17 +758,26 @@ def agreement(full: SessionData, cfg: dict) -> dict:
     }
 
 
-def run_length_s(run) -> float:
+def run_length_s(run, *, hop_s: float | None = None) -> float:
     """塊の長さ（秒）= 窓の数 × HOP（= 最後の窓の開始 − 最初の窓の開始 + 0.25。
-    塊の中の窓は 0.25 秒の格子で隣り合う）。"""
-    return run[-1] - run[0] + evaluate.HOP_S
+    塊の中の窓は 0.25 秒の格子で隣り合う）。hop_s（キーワード専用。None なら
+    evaluate.HOP_S）は格子（R63 の評価は 0.1。docs/decisions/0055 の D6）。"""
+    return run[-1] - run[0] + (evaluate.HOP_S if hop_s is None else hop_s)
 
 
-def breakdown(d: SessionData, info, metrics: dict) -> dict:
+def breakdown(
+    d: SessionData, info, metrics: dict, *, hop_s: float | None = None
+) -> dict:
     """5.3。誤検出の塊の主分類・副表、塊の長さ、c に紐づく塊、見逃しの近く。
-    主分類の合計が誤検出の回数と一致しなければ止める。"""
+    主分類の合計が誤検出の回数と一致しなければ止める。hop_s（キーワード専用。
+    None なら evaluate.HOP_S）は塊の作り方と長さに渡す（R63 の評価は 0.1。
+    docs/decisions/0055 の D3・D6）。"""
     pos = d.positive_windows()
-    fp = m4_compare.fp_runs(d.swallows, pos)
+    fp = (
+        m4_compare.fp_runs(d.swallows, pos)
+        if hop_s is None
+        else m4_compare.fp_runs(d.swallows, pos, hop_s=hop_s)
+    )
     if len(fp) != metrics["false_positive_runs"]:
         raise Stop(f"{d.name}: 誤検出の内訳の合計が誤検出の回数と一致しない")
     main = {c: 0 for c in m4_compare.FP_CATS}
@@ -754,13 +790,13 @@ def breakdown(d: SessionData, info, metrics: dict) -> dict:
                 sub[lb] += 1
     if sum(main.values()) != metrics["false_positive_runs"]:
         raise Stop(f"{d.name}: 誤検出の主分類の合計が誤検出の回数と一致しない")
-    runs = ed._runs(pos)
+    runs = ed._runs(pos, hop_s=hop_s)
     with_s = [
-        run_length_s(r)
+        run_length_s(r, hop_s=hop_s)
         for r in runs
         if any(evaluate._hits(w, t) for w in r for t in d.swallows)
     ]
-    fp_len = [run_length_s(r) for r in fp]
+    fp_len = [run_length_s(r, hop_s=hop_s) for r in fp]
     missed = [
         t for t in d.swallows if not any(evaluate._hits(w, t) for w in pos)
     ]
@@ -779,7 +815,7 @@ def breakdown(d: SessionData, info, metrics: dict) -> dict:
         "len_fp": fp_len,
         "missed": len(missed),
         "missed_near": near,
-        "cough": ed.cough_linked(d),
+        "cough": ed.cough_linked(d, hop_s=hop_s),
     }
 
 
